@@ -25,9 +25,10 @@ Without Homebrew, take the archive for your platform from the
 [releases](https://github.com/yungibly/sshound/releases) and copy `bin/sshound`
 onto your `PATH`, or build it with `cargo install --path .`.
 
-- **Wherever the files are:** needs `ffmpeg` on the `PATH` for decoding
-  (`brew install ffmpeg`). That is the remote machine, and your own too if you
-  play files on it.
+- **Wherever the files are:** common formats (WAV, FLAC, MP3, OGG/Vorbis,
+  AAC/MP4, ALAC, AIFF) decode built-in with nothing else to install. For other
+  formats (such as Opus, WMA, video containers, or surround downmix), `sshound`
+  falls back to `ffmpeg` on the `PATH` (`brew install ffmpeg`).
 - **Wherever the sound comes out:** needs nothing else on macOS; it plays
   through the default output device. On Linux it plays through `pw-cat` or
   `aplay`.
@@ -86,6 +87,7 @@ If that does not fit your setup:
 
 - `sshound --to HOST[:PORT] FILE` (or `$SSHOUND_TO`) names the listener explicitly.
 - `sshound --here FILE` plays on the machine it is on, without looking.
+- `sshound --lossless FILE` streams uncompressed 48 kHz stereo PCM instead of Opus.
 - `sshound listen --bind ADDR` listens somewhere else, e.g. `--bind 0.0.0.0`
   if you ssh over the LAN rather than Tailscale.
 - Without Tailscale, forward the port instead: `ssh -R 7746:localhost:7746 host`.
@@ -97,10 +99,14 @@ whether to allow incoming connections the first time; say yes.
 
 ## Good to know
 
-- Audio travels as uncompressed 48 kHz stereo, about 1.5 Mbit/s. That is fine on
-  a direct Tailscale connection and may stutter over a slow relayed one.
-- The whole file is decoded into memory before it plays: roughly 11 MB and a
-  tenth of a second per minute of audio.
+- Audio travels Opus-compressed at 192 kbit/s (48 kHz stereo) by default, roughly
+  8× smaller than raw PCM, so it holds up well over relayed Tailscale connections
+  and `ssh -R` tunnels. Pass `--lossless` for uncompressed 1.5 Mbit/s PCM; local
+  playback (`--here`) is always lossless and in-process.
+- Decoding is progressive: playback starts as soon as the first quarter-second is
+  ready while the rest of the track and waveform fill in behind it (~11 MB of
+  memory per minute of decoded audio), and the next file in a list is pre-decoded
+  in the background.
 - There is no authentication beyond the network: anyone who can reach the
   listener's port (by default, devices on your tailnet) can play sound through it.
 - Both ends need the same version of sshound. If they differ, the player says

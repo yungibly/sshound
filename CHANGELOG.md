@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.3.0
+
+- Remote audio is now compressed with Opus at 192 kbit/s (48 kHz stereo) by
+  default, cutting wire bandwidth roughly 8× so playback and seeks stay smooth
+  over relayed Tailscale connections and `ssh -R` tunnels. Pass `--lossless` to
+  stream uncompressed 48 kHz PCM instead.
+- Common formats (WAV, FLAC, MP3, OGG/Vorbis, AAC/MP4, ALAC, AIFF) now decode
+  in-process with high-quality FFT resampling, falling back to `ffmpeg` only for
+  other formats or multi-channel downmix.
+- Decoding is progressive and cancellable: playback starts as soon as the first
+  quarter-second is ready while the rest of the file and waveform fill in behind
+  it, switching tracks cancels in-flight decodes immediately, and the next file
+  in a list is pre-decoded in the background.
+- Startup and local playback are faster: multiple listener targets race in
+  parallel (eliminating the 1.5 s wait when falling back to `ssh -R`),
+  Tailscale discovery runs concurrently with decoding and reuses the winning
+  connection, and `--here` plays directly in-process without TCP loopback or
+  double-opening the audio device.
+- The listener's audio path is now lock-free and allocation-free on the audio
+  callback thread, debounces volume file writes out of the receive loop, buffers
+  and reuses command read memory, and parks idle threads to cut CPU wakeups
+  while paused.
+- The protocol has changed (`sshound3`), so update both ends together.
+
 ## v0.2.0
 
 - Without an ssh session to go by, the player looks for `sshound listen` on the
