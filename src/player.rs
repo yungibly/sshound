@@ -17,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::decode::Track;
 use crate::listen::LocalSink;
 use crate::proto::{self, Cmd, FRAME, RATE, Report};
 
@@ -68,7 +69,7 @@ struct Shared {
 }
 
 struct State {
-    pcm: Option<Arc<Vec<u8>>>,
+    track: Option<Arc<Track>>,
     playing: bool,
     /// Volume in percent, as the listener last reported it.
     volume: Option<u8>,
@@ -90,11 +91,17 @@ struct State {
 
 impl State {
     fn total(&self) -> u64 {
-        self.pcm.as_ref().map_or(0, |p| (p.len() / FRAME) as u64)
+        self.track.as_ref().map_or(0, |t| t.frames())
     }
 
     fn pos(&self) -> u64 {
         (self.base + self.played.min(self.sent)).min(self.total())
+    }
+
+    fn ended(&self) -> bool {
+        self.track.as_ref().is_some_and(|t| {
+            t.is_complete() && self.base + self.sent >= t.frames() && self.played >= self.sent
+        })
     }
 
     /// Restart the stream from `at`: everything in flight belongs to a dead epoch.
@@ -147,9 +154,9 @@ impl Player {
     }
 
     /// Start playing a new track from the beginning.
-    pub fn load(&self, pcm: Arc<Vec<u8>>) {
+    pub fn load(&self, track: Arc<Track>) {
         self.update(|s| {
-            s.pcm = Some(pcm);
+            s.track = Some(track);
             s.rebase(0);
             s.playing = true;
         });
@@ -157,7 +164,7 @@ impl Player {
 
     pub fn unload(&self) {
         self.update(|s| {
-            s.pcm = None;
+            s.track = None;
             s.rebase(0);
         });
     }
@@ -185,7 +192,7 @@ impl Player {
         Status {
             pos: s.pos(),
             playing: s.playing,
-            ended: s.pcm.is_some() && s.base + s.sent >= s.total() && s.played >= s.sent,
+            ended: s.ended(),
             link: s.link.clone(),
             volume: s.volume_wanted.or(s.volume),
         }
@@ -205,7 +212,7 @@ impl Shared {
     fn new(link: Link, volume: Option<u8>) -> Shared {
         Shared {
             state: Mutex::new(State {
-                pcm: None,
+                track: None,
                 playing: false,
                 volume,
                 volume_wanted: None,
@@ -239,11 +246,12 @@ impl Shared {
 fn run_local(shared: &Shared, mut sink: LocalSink) {
     let mut epoch = None;
     let mut paused = None;
+    let mut scratch = Vec::with_capacity(WINDOW as usize * FRAME);
 
     loop {
         // Pull the latest playback progress from the local audio source.
         let r = sink.source.report();
-        let (seen, flush_epoch, new_volume, new_paused, feed) = {
+        let (seen, flush_epoch, new_volume, new_paused, feed, waiting_decode) = {
             let mut s = shared.lock();
             if s.quit {
                 if let Some(v) = s.volume_wanted.take() {
@@ -261,22 +269,34 @@ fn run_local(shared: &Shared, mut sink: LocalSink) {
             if let Some(v) = new_volume {
                 s.volume = Some(v);
             }
-            let want_paused = !(s.playing && s.pcm.is_some());
+            let want_paused = !(s.playing && s.track.is_some());
             let new_paused = (paused != Some(want_paused)).then_some(want_paused);
 
-            let feed = s.pcm.clone().and_then(|pcm| {
+            let mut waiting_decode = false;
+            let feed = s.track.clone().and_then(|track| {
                 let at = s.base + s.sent;
-                let left = s.total().saturating_sub(at);
+                let decoded = track.decoded_frames();
+                let left = decoded.saturating_sub(at);
                 let room = WINDOW.saturating_sub(s.sent.saturating_sub(s.consumed));
                 let n = left.min(room);
                 if n > 0 {
                     s.sent += n;
-                    Some((pcm, at, n))
+                    Some((track, at, n))
                 } else {
+                    if !track.is_complete() && room > 0 {
+                        waiting_decode = true;
+                    }
                     None
                 }
             });
-            (s.seq, flush_epoch, new_volume, new_paused, feed)
+            (
+                s.seq,
+                flush_epoch,
+                new_volume,
+                new_paused,
+                feed,
+                waiting_decode,
+            )
         };
 
         if let Some(ep) = flush_epoch {
@@ -290,9 +310,10 @@ fn run_local(shared: &Shared, mut sink: LocalSink) {
             paused = Some(p);
             sink.source.set_paused(p);
         }
-        if let Some((pcm, at, n)) = feed {
-            let (from, to) = (at as usize * FRAME, (at + n) as usize * FRAME);
-            let mut slice = &pcm[from..to];
+        if let Some((track, at, n)) = feed {
+            scratch.clear();
+            track.copy_frames(at, n as usize, &mut scratch);
+            let mut slice = scratch.as_slice();
             while !slice.is_empty() {
                 let pushed = sink.source.push(slice);
                 if pushed == 0 {
@@ -302,7 +323,10 @@ fn run_local(shared: &Shared, mut sink: LocalSink) {
             }
         }
 
-        let wait = sink.maintain().unwrap_or(Duration::from_secs(60));
+        let mut wait = sink.maintain().unwrap_or(Duration::from_secs(60));
+        if waiting_decode {
+            wait = wait.min(Duration::from_millis(15));
+        }
         shared.wait(seen, wait);
     }
 }
@@ -520,10 +544,11 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64) {
     let mut paused = None;
     let mut last_write = Instant::now();
     let mut out = Vec::with_capacity(WINDOW as usize * FRAME + 256);
+    let mut scratch = Vec::with_capacity(WINDOW as usize * FRAME);
 
     loop {
         out.clear();
-        let (seen, flush_cmd, vol_cmd, pause_cmd, audio_batch) = {
+        let (seen, flush_cmd, vol_cmd, pause_cmd, audio_batch, waiting_decode) = {
             let mut s = shared.lock();
             if s.quit || s.conn != conn {
                 return;
@@ -538,7 +563,7 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64) {
                 .inspect(|&w| {
                     volume_sent = Some(w);
                 });
-            let want_paused = !(s.playing && s.pcm.is_some());
+            let want_paused = !(s.playing && s.track.is_some());
             let pause_cmd = (paused != Some(want_paused)).then(|| {
                 paused = Some(want_paused);
                 want_paused
@@ -546,23 +571,42 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64) {
             // Reserve the frame range under the lock, then copy PCM into `out`
             // after releasing it. Audio is queued even while paused so resuming
             // is instant.
-            let audio_batch = s.pcm.clone().and_then(|pcm| {
+            let mut waiting_decode = false;
+            let audio_batch = s.track.clone().and_then(|track| {
+                let decoded = track.decoded_frames();
+                let complete = track.is_complete();
                 let start = s.base + s.sent;
                 let mut total_n = 0u64;
                 loop {
                     let at = s.base + s.sent;
-                    let left = s.total().saturating_sub(at);
+                    let left = decoded.saturating_sub(at);
                     let room = WINDOW.saturating_sub(s.sent.saturating_sub(s.consumed));
-                    let n = left.min(CHUNK);
+                    let n = if complete {
+                        left.min(CHUNK)
+                    } else if left >= CHUNK {
+                        CHUNK
+                    } else {
+                        if room >= CHUNK {
+                            waiting_decode = true;
+                        }
+                        0
+                    };
                     if n == 0 || n > room {
                         break;
                     }
                     s.sent += n;
                     total_n += n;
                 }
-                (total_n > 0).then_some((pcm, start, total_n))
+                (total_n > 0).then_some((track, start, total_n))
             });
-            (s.seq, flush_cmd, vol_cmd, pause_cmd, audio_batch)
+            (
+                s.seq,
+                flush_cmd,
+                vol_cmd,
+                pause_cmd,
+                audio_batch,
+                waiting_decode,
+            )
         };
 
         if let Some(ep) = flush_cmd {
@@ -574,13 +618,14 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64) {
         if let Some(p) = pause_cmd {
             Cmd::Pause(p).encode(&mut out);
         }
-        if let Some((pcm, start, total_n)) = audio_batch {
+        if let Some((track, start, total_n)) = audio_batch {
+            scratch.clear();
+            let got = track.copy_frames(start, total_n as usize, &mut scratch) as u64;
             let mut off = 0u64;
-            while off < total_n {
-                let n = (total_n - off).min(CHUNK);
-                let at = start + off;
-                let (from, to) = (at as usize * FRAME, (at + n) as usize * FRAME);
-                proto::encode_audio(&mut out, &pcm[from..to]);
+            while off < got {
+                let n = (got - off).min(CHUNK);
+                let (from, to) = (off as usize * FRAME, (off + n) as usize * FRAME);
+                proto::encode_audio(&mut out, &scratch[from..to]);
                 off += n;
             }
         }
@@ -598,7 +643,12 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64) {
             }
             last_write = Instant::now();
         }
-        shared.wait(seen, Duration::from_millis(200));
+        let wait = if waiting_decode {
+            Duration::from_millis(15)
+        } else {
+            Duration::from_millis(200)
+        };
+        shared.wait(seen, wait);
     }
 }
 
@@ -607,9 +657,9 @@ mod tests {
     use super::*;
     use crate::listen;
 
-    fn tone(seconds: f32) -> Arc<Vec<u8>> {
+    fn tone(seconds: f32) -> Arc<Track> {
         let frames = (seconds * RATE as f32) as usize;
-        Arc::new(
+        Track::from_pcm(
             (0..frames * 2)
                 .flat_map(|i| ((i % 200) as i16 * 50).to_le_bytes())
                 .collect(),

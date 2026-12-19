@@ -179,12 +179,7 @@ fn play(args: Vec<OsString>) -> Result<()> {
         // Some terminals reach this machine without going through ssh. Start
         // decoding the first file immediately while probing active Tailscale
         // peers so discovery does not delay playback startup.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let first = files[0].clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(decode::decode(&first));
-        });
-        preflight = Some(rx);
+        preflight = Some(decode::start(&files[0]));
         tailnet::find_listener(proto::PORT).map(|(addr, stream)| {
             let target = addr.to_string();
             (vec![target.clone()], Some((target, stream)))
