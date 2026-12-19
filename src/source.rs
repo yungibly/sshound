@@ -197,7 +197,6 @@ impl Source {
     }
 
     /// Append stereo `i16` PCM frames directly. Returns the number of frames accepted.
-    #[allow(dead_code)]
     pub fn push_frames(&self, frames: &[[i16; 2]]) -> usize {
         let w = self.write_idx.load(Ordering::Relaxed);
         let r = self.read_idx.load(Ordering::Acquire);

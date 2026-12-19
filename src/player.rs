@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::decode::Track;
 use crate::listen::LocalSink;
-use crate::proto::{self, Cmd, FRAME, RATE, Report};
+use crate::proto::{self, Cmd, FRAME, OPUS_FRAME, OPUS_LOOKAHEAD, RATE, Report};
 
 /// How much audio to keep queued at the listener.
 const WINDOW: u64 = RATE as u64 / 2;
@@ -118,16 +118,21 @@ impl Player {
     /// `targets` are `host:port` addresses to try until one answers.
     #[cfg(test)]
     pub fn new(targets: Vec<String>) -> Player {
-        Self::with_initial(targets, None)
+        Self::with_initial(targets, None, false)
     }
 
     /// Connect to `targets`, reusing `initial` (an already-open TCP connection
     /// from discovery) for the first attempt before falling back to `targets`.
-    pub fn with_initial(targets: Vec<String>, initial: Option<(String, TcpStream)>) -> Player {
+    /// When `lossless` is false (default), audio is Opus-compressed on the wire.
+    pub fn with_initial(
+        targets: Vec<String>,
+        initial: Option<(String, TcpStream)>,
+        lossless: bool,
+    ) -> Player {
         let first = targets.first().cloned().unwrap_or_default();
         let shared = Arc::new(Shared::new(Link::Waiting(first), None));
         let worker = shared.clone();
-        thread::spawn(move || run_remote(&worker, &targets, initial));
+        thread::spawn(move || run_remote(&worker, &targets, initial, lossless));
         Player {
             shared,
             local_worker: None,
@@ -331,7 +336,12 @@ fn run_local(shared: &Shared, mut sink: LocalSink) {
     }
 }
 
-fn run_remote(shared: &Shared, targets: &[String], mut initial: Option<(String, TcpStream)>) {
+fn run_remote(
+    shared: &Shared,
+    targets: &[String],
+    mut initial: Option<(String, TcpStream)>,
+    lossless: bool,
+) {
     let me = crate::hostname();
     let mut conn = 0u64;
     loop {
@@ -375,7 +385,7 @@ fn run_remote(shared: &Shared, targets: &[String], mut initial: Option<(String, 
         if let Ok(reader) = stream.try_clone() {
             thread::scope(|scope| {
                 scope.spawn(|| read_reports(shared, reader, conn));
-                send(shared, &stream, conn);
+                send(shared, &stream, conn, lossless);
                 // Also stops the reader.
                 let _ = stream.shutdown(Shutdown::Both);
             });
@@ -537,14 +547,38 @@ fn read_reports(shared: &Shared, stream: TcpStream, conn: u64) {
     }
 }
 
+enum AudioBatch {
+    Pcm {
+        track: Arc<Track>,
+        start: u64,
+        frames: u64,
+    },
+    Opus {
+        track: Arc<Track>,
+        /// `(input_start_frame, input_len, trim_skip, trim_keep)` per 20 ms packet.
+        packets: Vec<(u64, usize, u16, u16)>,
+    },
+}
+
 /// Push state and audio to the listener until the connection is lost.
-fn send(shared: &Shared, mut stream: &TcpStream, conn: u64) {
+fn send(shared: &Shared, mut stream: &TcpStream, conn: u64, lossless: bool) {
     let mut epoch = None;
     let mut volume_sent = None;
     let mut paused = None;
     let mut last_write = Instant::now();
-    let mut out = Vec::with_capacity(WINDOW as usize * FRAME + 256);
+    let mut out = Vec::with_capacity(if lossless {
+        WINDOW as usize * FRAME + 256
+    } else {
+        32 * 1024
+    });
     let mut scratch = Vec::with_capacity(WINDOW as usize * FRAME);
+
+    // Opus streaming state (reset on every epoch flush).
+    let mut opus_enc = None;
+    let mut opus_in = vec![0.0f32; OPUS_FRAME * 2];
+    let mut opus_pkt = [0u8; 4000];
+    let mut enc_read = 0u64;
+    let mut enc_skip = OPUS_LOOKAHEAD;
 
     loop {
         out.clear();
@@ -555,6 +589,8 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64) {
             }
             let flush_cmd = (epoch != Some(s.epoch)).then(|| {
                 epoch = Some(s.epoch);
+                enc_read = 0;
+                enc_skip = OPUS_LOOKAHEAD;
                 s.epoch
             });
             let vol_cmd = s
@@ -568,36 +604,82 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64) {
                 paused = Some(want_paused);
                 want_paused
             });
-            // Reserve the frame range under the lock, then copy PCM into `out`
-            // after releasing it. Audio is queued even while paused so resuming
-            // is instant.
+            // Reserve the frame range under the lock, then copy/encode outside it.
+            // Audio is queued even while paused so resuming is instant.
             let mut waiting_decode = false;
             let audio_batch = s.track.clone().and_then(|track| {
                 let decoded = track.decoded_frames();
                 let complete = track.is_complete();
-                let start = s.base + s.sent;
-                let mut total_n = 0u64;
-                loop {
-                    let at = s.base + s.sent;
-                    let left = decoded.saturating_sub(at);
-                    let room = WINDOW.saturating_sub(s.sent.saturating_sub(s.consumed));
-                    let n = if complete {
-                        left.min(CHUNK)
-                    } else if left >= CHUNK {
-                        CHUNK
-                    } else {
-                        if room >= CHUNK {
-                            waiting_decode = true;
+                if lossless {
+                    let start = s.base + s.sent;
+                    let mut total_n = 0u64;
+                    loop {
+                        let at = s.base + s.sent;
+                        let left = decoded.saturating_sub(at);
+                        let room = WINDOW.saturating_sub(s.sent.saturating_sub(s.consumed));
+                        let n = if complete {
+                            left.min(CHUNK)
+                        } else if left >= CHUNK {
+                            CHUNK
+                        } else {
+                            if room >= CHUNK {
+                                waiting_decode = true;
+                            }
+                            0
+                        };
+                        if n == 0 || n > room {
+                            break;
                         }
-                        0
-                    };
-                    if n == 0 || n > room {
-                        break;
+                        s.sent += n;
+                        total_n += n;
                     }
-                    s.sent += n;
-                    total_n += n;
+                    (total_n > 0).then_some(AudioBatch::Pcm {
+                        track,
+                        start,
+                        frames: total_n,
+                    })
+                } else {
+                    let total_out = decoded.saturating_sub(s.base);
+                    let mut packets = Vec::new();
+                    loop {
+                        let room = WINDOW.saturating_sub(s.sent.saturating_sub(s.consumed));
+                        let skip = enc_skip.min(OPUS_FRAME);
+                        let max_keep = (OPUS_FRAME - skip) as u64;
+                        if complete {
+                            let remaining_out = total_out.saturating_sub(s.sent);
+                            if remaining_out == 0 {
+                                break;
+                            }
+                            let keep = max_keep.min(remaining_out);
+                            if keep > room {
+                                break;
+                            }
+                            let in_at = s.base + enc_read;
+                            let in_len = decoded.saturating_sub(in_at).min(OPUS_FRAME as u64);
+                            enc_read += in_len;
+                            enc_skip -= skip;
+                            s.sent += keep;
+                            packets.push((in_at, in_len as usize, skip as u16, keep as u16));
+                        } else {
+                            let avail_in = decoded.saturating_sub(s.base + enc_read);
+                            if avail_in < OPUS_FRAME as u64 {
+                                if max_keep <= room {
+                                    waiting_decode = true;
+                                }
+                                break;
+                            }
+                            if max_keep > room {
+                                break;
+                            }
+                            let in_at = s.base + enc_read;
+                            enc_read += OPUS_FRAME as u64;
+                            enc_skip -= skip;
+                            s.sent += max_keep;
+                            packets.push((in_at, OPUS_FRAME, skip as u16, max_keep as u16));
+                        }
+                    }
+                    (!packets.is_empty()).then_some(AudioBatch::Opus { track, packets })
                 }
-                (total_n > 0).then_some((track, start, total_n))
             });
             (
                 s.seq,
@@ -611,6 +693,7 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64) {
 
         if let Some(ep) = flush_cmd {
             Cmd::Flush(ep).encode(&mut out);
+            opus_enc = None;
         }
         if let Some(v) = vol_cmd {
             Cmd::Volume(v).encode(&mut out);
@@ -618,16 +701,53 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64) {
         if let Some(p) = pause_cmd {
             Cmd::Pause(p).encode(&mut out);
         }
-        if let Some((track, start, total_n)) = audio_batch {
-            scratch.clear();
-            let got = track.copy_frames(start, total_n as usize, &mut scratch) as u64;
-            let mut off = 0u64;
-            while off < got {
-                let n = (got - off).min(CHUNK);
-                let (from, to) = (off as usize * FRAME, (off + n) as usize * FRAME);
-                proto::encode_audio(&mut out, &scratch[from..to]);
-                off += n;
+        match audio_batch {
+            Some(AudioBatch::Pcm {
+                track,
+                start,
+                frames,
+            }) => {
+                scratch.clear();
+                let got = track.copy_frames(start, frames as usize, &mut scratch) as u64;
+                let mut off = 0u64;
+                while off < got {
+                    let n = (got - off).min(CHUNK);
+                    let (from, to) = (off as usize * FRAME, (off + n) as usize * FRAME);
+                    proto::encode_audio(&mut out, &scratch[from..to]);
+                    off += n;
+                }
             }
+            Some(AudioBatch::Opus { track, packets }) => {
+                let enc = opus_enc.get_or_insert_with(proto::new_opus_encoder);
+                for (in_at, in_len, skip, keep) in packets {
+                    scratch.clear();
+                    let got = if in_len > 0 {
+                        track.copy_frames(in_at, in_len, &mut scratch)
+                    } else {
+                        0
+                    };
+                    for (i, frame) in scratch.as_chunks::<FRAME>().0.iter().take(got).enumerate() {
+                        let l = i16::from_le_bytes([frame[0], frame[1]]) as f32 / 32768.0;
+                        let r = i16::from_le_bytes([frame[2], frame[3]]) as f32 / 32768.0;
+                        opus_in[i * 2] = l;
+                        opus_in[i * 2 + 1] = r;
+                    }
+                    if got < OPUS_FRAME {
+                        opus_in[got * 2..OPUS_FRAME * 2].fill(0.0);
+                    }
+                    match enc.encode(&opus_in, OPUS_FRAME, &mut opus_pkt) {
+                        Ok(n) => proto::encode_opus(&mut out, skip, keep, &opus_pkt[..n]),
+                        Err(_) => {
+                            let mut s = shared.lock();
+                            if s.conn == conn {
+                                s.conn = 0;
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            None => {}
         }
 
         if out.is_empty() && last_write.elapsed() > Duration::from_secs(1) {
@@ -885,5 +1005,38 @@ mod tests {
         assert_eq!(player2.status().volume, Some(55));
         drop(player2);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn opus_delivers_exact_frame_counts_for_tiny_and_odd_lengths() {
+        let player = connected();
+        for frames in [3usize, 900, 10_123] {
+            let pcm: Vec<u8> = (0..frames * 2)
+                .flat_map(|i| ((i % 200) as i16 * 40).to_le_bytes())
+                .collect();
+            player.load(Track::from_pcm(pcm));
+            wait_for("track end", Duration::from_secs(5), || {
+                player.status().ended
+            });
+            assert_eq!(
+                player.status().pos,
+                frames as u64,
+                "exact frame count mismatch for {frames} frames"
+            );
+        }
+    }
+
+    #[test]
+    fn lossless_mode_plays_through_in_real_time() {
+        let addr = listen::spawn_local(true).unwrap();
+        let player = Player::with_initial(vec![addr.to_string()], None, true);
+        wait_for("lossless connection", Duration::from_secs(5), || {
+            matches!(player.status().link, Link::Connected(_))
+        });
+        player.load(tone(0.5));
+        wait_for("lossless end", Duration::from_secs(5), || {
+            player.status().ended
+        });
+        assert_eq!(player.status().pos, RATE as u64 / 2);
     }
 }

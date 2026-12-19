@@ -56,7 +56,7 @@ class ReleaseTests(unittest.TestCase):
                 self.assertIn(f"{digest}  {name}", (output / "SHA256SUMS").read_text())
         # Ruby escapes and interpolation must reach the formula untouched.
         self.assertIn(r'assert_equal "sshound #{version}\n"', formula)
-        self.assertIn(r'socket.write "sshound2\x04brew"', formula)
+        self.assertIn(r'socket.write "sshound3\x04brew"', formula)
         self.assertTrue(formula.endswith("end\n"))
         self.assertIn("Second.", (output / "notes.md").read_text())
 
