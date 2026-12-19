@@ -3,8 +3,8 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::sync::Arc;
+use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -20,7 +20,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
-use crate::decode::{self, Track};
+use crate::decode::{self, DecodeJob, Track};
 use crate::player::{Link, Player, Status};
 use crate::proto::RATE;
 
@@ -52,8 +52,8 @@ enum Act {
     Next,
 }
 
-/// A finished decode, tagged with the load it belongs to.
-type Decoded = (u64, Result<Track>);
+/// How often to redraw the waveform while a long track is still decoding.
+const WAVE_REFRESH: Duration = Duration::from_millis(100);
 
 /// What is on screen, as far as deciding whether to redraw goes.
 #[derive(PartialEq)]
@@ -63,6 +63,8 @@ struct Picture {
     load: u64,
     view: std::mem::Discriminant<View>,
     clock: (u64, u8),
+    total_clock: (u64, u8),
+    wave_rev: u64,
     head: usize,
     playing: bool,
     link: Link,
@@ -83,8 +85,27 @@ fn clock_key(frames: u64, total: u64) -> (u64, u8) {
 
 enum View {
     Loading,
-    Ready(Track),
+    Ready(Arc<Track>),
     Failed(String),
+}
+
+enum PrefetchState {
+    Decoding(DecodeJob),
+    Ready(Arc<Track>),
+    Failed(String),
+}
+
+struct Prefetch {
+    idx: usize,
+    state: PrefetchState,
+}
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        if let PrefetchState::Ready(track) = &self.state {
+            track.cancel();
+        }
+    }
 }
 
 struct App {
@@ -98,9 +119,13 @@ struct App {
     /// rather than being sent to a listener.
     here: Option<String>,
     volume_changed: Option<Instant>,
-    decoded: (Sender<Decoded>, Receiver<Decoded>),
+    active_job: Option<DecodeJob>,
+    prefetch: Option<Prefetch>,
     load_id: u64,
     bars: Vec<f32>,
+    bars_version: u64,
+    wave_rev: u64,
+    last_wave_refresh: Instant,
     // Where things were last drawn, for the mouse.
     wave: Rect,
     buttons: Vec<(Rect, Act)>,
@@ -115,7 +140,7 @@ pub fn run(
     files: Vec<PathBuf>,
     player: Player,
     here: Option<String>,
-    preflight: Option<Receiver<Result<Track>>>,
+    preflight: Option<DecodeJob>,
 ) -> Result<()> {
     let mut terminal = ratatui::init();
     // ratatui's panic hook restores the screen; make sure the mouse goes back too.
@@ -134,15 +159,20 @@ pub fn run(
         player,
         here,
         volume_changed: None,
-        decoded: mpsc::channel(),
+        active_job: None,
+        prefetch: None,
         load_id: 0,
         bars: Vec::new(),
+        bars_version: 0,
+        wave_rev: 0,
+        last_wave_refresh: Instant::now(),
         wave: Rect::default(),
         buttons: Vec::new(),
         scrubbing: false,
         quit: false,
     };
     let result = app.run(&mut terminal, preflight);
+    app.cancel_background();
 
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
@@ -150,23 +180,24 @@ pub fn run(
 }
 
 impl App {
-    fn run(
-        &mut self,
-        terminal: &mut DefaultTerminal,
-        preflight: Option<Receiver<Result<Track>>>,
-    ) -> Result<()> {
-        if let Some(rx) = preflight {
+    fn cancel_background(&mut self) {
+        self.active_job = None;
+        self.prefetch = None;
+        if let View::Ready(track) = &self.view {
+            track.cancel();
+        }
+    }
+
+    fn run(&mut self, terminal: &mut DefaultTerminal, preflight: Option<DecodeJob>) -> Result<()> {
+        if let Some(job) = preflight {
             self.idx = 0;
             self.view = View::Loading;
             self.bars.clear();
+            self.bars_version = 0;
+            self.wave_rev = 0;
             self.player.unload();
             self.load_id += 1;
-            let (id, done) = (self.load_id, self.decoded.0.clone());
-            thread::spawn(move || {
-                if let Ok(res) = rx.recv() {
-                    let _ = done.send((id, res));
-                }
-            });
+            self.active_job = Some(job);
         } else {
             self.open(0);
         }
@@ -208,12 +239,14 @@ impl App {
     fn poll_interval(&self, status: &Status) -> Duration {
         if matches!(self.view, View::Loading) || self.volume_lit() {
             Duration::from_millis(16)
-        } else if status.playing && matches!(self.view, View::Ready(_)) {
-            let total = self.frames();
-            if total > 0 && total < 10 * RATE as u64 {
+        } else if let View::Ready(track) = &self.view {
+            let total = track.frames();
+            if status.playing && total > 0 && total < 10 * RATE as u64 {
                 Duration::from_millis(16)
-            } else {
+            } else if status.playing || !track.is_complete() {
                 Duration::from_millis(50)
+            } else {
+                Duration::from_millis(250)
             }
         } else {
             Duration::from_millis(250)
@@ -221,19 +254,45 @@ impl App {
     }
 
     fn open(&mut self, idx: usize) {
+        if let View::Ready(old) = &self.view {
+            old.cancel();
+        }
+        self.active_job = None;
         self.idx = idx;
-        self.view = View::Loading;
         self.bars.clear();
+        self.bars_version = 0;
+        self.wave_rev = 0;
+        self.last_wave_refresh = Instant::now();
         self.player.unload();
         self.load_id += 1;
-        let (id, path, done) = (
-            self.load_id,
-            self.files[idx].clone(),
-            self.decoded.0.clone(),
-        );
-        thread::spawn(move || {
-            let _ = done.send((id, decode::decode(&path)));
-        });
+
+        // Adopt a matching prefetched track or in-flight prefetch job if available;
+        // any mismatched prefetch is dropped here, cancelling its background decode.
+        if let Some(mut pref) = self.prefetch.take()
+            && pref.idx == idx
+        {
+            match std::mem::replace(&mut pref.state, PrefetchState::Failed(String::new())) {
+                PrefetchState::Ready(track) => {
+                    self.player.load(track.clone());
+                    self.view = View::Ready(track);
+                    return;
+                }
+                PrefetchState::Decoding(job) => {
+                    self.view = View::Loading;
+                    self.active_job = Some(job);
+                    return;
+                }
+                PrefetchState::Failed(why) => {
+                    if !self.step_to(self.direction) {
+                        self.view = View::Failed(why);
+                    }
+                    return;
+                }
+            }
+        }
+
+        self.view = View::Loading;
+        self.active_job = Some(decode::start(&self.files[idx]));
     }
 
     fn neighbour(&self, step: isize) -> Option<usize> {
@@ -252,24 +311,67 @@ impl App {
     }
 
     fn tick(&mut self) {
-        while let Ok((id, result)) = self.decoded.1.try_recv() {
-            if id != self.load_id {
-                continue; // a file we have already moved on from
-            }
-            match result {
-                Ok(track) => {
-                    self.player.load(track.pcm.clone());
+        if let Some(job) = self.active_job.as_mut() {
+            match job.try_recv() {
+                Ok(Ok(track)) => {
+                    self.active_job = None;
+                    self.player.load(track.clone());
                     self.view = View::Ready(track);
+                    self.last_wave_refresh = Instant::now();
                 }
-                // Skip over things that are not audio when working through a list.
-                Err(e) => {
+                Ok(Err(e)) => {
+                    self.active_job = None;
+                    // Skip over things that are not audio when working through a list.
                     if !self.step_to(self.direction) {
                         self.view = View::Failed(format!("{e:#}"));
                     }
                 }
+                Err(TryRecvError::Disconnected) => {
+                    self.active_job = None;
+                    if !self.step_to(self.direction) {
+                        self.view = View::Failed("decode cancelled".into());
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
             }
         }
-        if matches!(self.view, View::Ready(_)) {
+
+        // Advance any background prefetch of the next track.
+        if let Some(pref) = self.prefetch.as_mut()
+            && let PrefetchState::Decoding(job) = &mut pref.state
+        {
+            match job.try_recv() {
+                Ok(Ok(track)) => pref.state = PrefetchState::Ready(track),
+                Ok(Err(e)) => pref.state = PrefetchState::Failed(format!("{e:#}")),
+                Err(TryRecvError::Disconnected) => {
+                    pref.state = PrefetchState::Failed("decode cancelled".into());
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let View::Ready(track) = &self.view {
+            let ver = track.version();
+            let complete = track.is_complete();
+            if ver != self.wave_rev
+                && (complete || self.last_wave_refresh.elapsed() >= WAVE_REFRESH)
+            {
+                self.wave_rev = ver;
+                self.last_wave_refresh = Instant::now();
+            }
+
+            // Once the current track finishes decoding, pre-decode the next one
+            // in the playlist so `n` and auto-advance are instant.
+            if complete
+                && self.prefetch.is_none()
+                && let Some(next_idx) = self.neighbour(1)
+            {
+                self.prefetch = Some(Prefetch {
+                    idx: next_idx,
+                    state: PrefetchState::Decoding(decode::start(&self.files[next_idx])),
+                });
+            }
+
             let status = self.player.status();
             if status.ended && status.playing && !self.step_to(1) {
                 self.player.set_playing(false);
@@ -286,6 +388,8 @@ impl App {
             load: self.load_id,
             view: std::mem::discriminant(&self.view),
             clock: clock_key(status.pos, total),
+            total_clock: clock_key(total, total),
+            wave_rev: self.wave_rev,
             head: head(status, total, bar_count(wave_width(size.width))),
             playing: status.playing,
             link: status.link.clone(),
@@ -300,7 +404,7 @@ impl App {
 
     fn frames(&self) -> u64 {
         match &self.view {
-            View::Ready(track) => track.frames,
+            View::Ready(track) => track.frames(),
             _ => 0,
         }
     }
@@ -454,10 +558,12 @@ impl App {
             View::Failed(why) => return centred(frame, area, why, BAD),
         };
         let count = bar_count(area.width);
-        if self.bars.len() != count {
-            self.bars = track.envelope.bars(count);
+        let ver = track.version();
+        if self.bars.len() != count || self.bars_version != ver {
+            self.bars = track.bars(count);
+            self.bars_version = ver;
         }
-        let head = head(status, track.frames, count);
+        let head = head(status, track.frames(), count);
         bars(frame.buffer_mut(), area, &self.bars, head);
         self.wave = area;
     }
