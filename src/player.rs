@@ -1,20 +1,23 @@
-//! The playback engine on the remote side: holds the decoded track, keeps a
-//! connection to the listener, and feeds it audio a little ahead of the playhead.
+//! The playback engine: holds the decoded track and feeds audio a little ahead
+//! of the playhead — either over TCP to a remote `sshound listen`, or directly
+//! into an in-process `LocalSink` when playing on this machine.
 //!
-//! The listener's audio device is the clock. It reports how much it has taken
-//! and how much has been heard; we top its queue up to `WINDOW` and show the
-//! heard position. Pause, volume and seek are commands, so they act at once
-//! however much audio is queued.
+//! The audio device is the clock. It reports how much it has taken and how
+//! much has been heard; we top its queue up to `WINDOW` and show the heard
+//! position. Pause, volume and seek are commands, so they act at once however
+//! much audio is queued.
 //!
-//! The volume belongs to the listener, which remembers it: we show what it
+//! The volume belongs to the output end, which remembers it: we show what it
 //! reports and ask it for changes.
 
-use std::io::{self, Write};
+use std::io::{self, BufReader, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::listen::LocalSink;
 use crate::proto::{self, Cmd, FRAME, RATE, Report};
 
 /// How much audio to keep queued at the listener.
@@ -23,6 +26,9 @@ const WINDOW: u64 = RATE as u64 / 2;
 const CHUNK: u64 = RATE as u64 / 50;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Head start given to earlier targets before racing the next one (e.g. direct
+/// SSH client IP vs `ssh -R` localhost tunnel).
+const TARGET_STAGGER: Duration = Duration::from_millis(75);
 /// The listener reports at least twice a second; this long without one means it is gone.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -52,6 +58,8 @@ pub struct Status {
 
 pub struct Player {
     shared: Arc<Shared>,
+    /// Joined on drop for local playback so pending volume saves flush cleanly.
+    local_worker: Option<JoinHandle<()>>,
 }
 
 struct Shared {
@@ -100,30 +108,35 @@ impl State {
 }
 
 impl Player {
-    /// `targets` are `host:port` addresses to try, in order, until one answers.
+    /// `targets` are `host:port` addresses to try until one answers.
+    #[cfg(test)]
     pub fn new(targets: Vec<String>) -> Player {
+        Self::with_initial(targets, None)
+    }
+
+    /// Connect to `targets`, reusing `initial` (an already-open TCP connection
+    /// from discovery) for the first attempt before falling back to `targets`.
+    pub fn with_initial(targets: Vec<String>, initial: Option<(String, TcpStream)>) -> Player {
         let first = targets.first().cloned().unwrap_or_default();
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                pcm: None,
-                playing: false,
-                volume: None,
-                volume_wanted: None,
-                base: 0,
-                epoch: 0,
-                sent: 0,
-                consumed: 0,
-                played: 0,
-                conn: 0,
-                link: Link::Waiting(first),
-                seq: 0,
-                quit: false,
-            }),
-            wake: Condvar::new(),
-        });
+        let shared = Arc::new(Shared::new(Link::Waiting(first), None));
         let worker = shared.clone();
-        thread::spawn(move || run(&worker, &targets));
-        Player { shared }
+        thread::spawn(move || run_remote(&worker, &targets, initial));
+        Player {
+            shared,
+            local_worker: None,
+        }
+    }
+
+    /// Play directly through a local `LocalSink` in-process, with no TCP loopback.
+    pub fn local(sink: LocalSink) -> Player {
+        let volume = Some(sink.source.report().volume);
+        let shared = Arc::new(Shared::new(Link::Connected("this machine".into()), volume));
+        let worker = shared.clone();
+        let handle = thread::spawn(move || run_local(&worker, sink));
+        Player {
+            shared,
+            local_worker: Some(handle),
+        }
     }
 
     fn update(&self, change: impl FnOnce(&mut State)) {
@@ -162,6 +175,11 @@ impl Player {
         self.update(|s| s.volume_wanted = Some(percent.min(100)));
     }
 
+    /// Monotonic counter bumped whenever player state changes.
+    pub fn seq(&self) -> u64 {
+        self.shared.lock().seq
+    }
+
     pub fn status(&self) -> Status {
         let s = self.shared.lock();
         Status {
@@ -177,10 +195,34 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.update(|s| s.quit = true);
+        if let Some(handle) = self.local_worker.take() {
+            let _ = handle.join();
+        }
     }
 }
 
 impl Shared {
+    fn new(link: Link, volume: Option<u8>) -> Shared {
+        Shared {
+            state: Mutex::new(State {
+                pcm: None,
+                playing: false,
+                volume,
+                volume_wanted: None,
+                base: 0,
+                epoch: 0,
+                sent: 0,
+                consumed: 0,
+                played: 0,
+                conn: 0,
+                link,
+                seq: 0,
+                quit: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -194,14 +236,93 @@ impl Shared {
     }
 }
 
-fn run(shared: &Shared, targets: &[String]) {
+fn run_local(shared: &Shared, mut sink: LocalSink) {
+    let mut epoch = None;
+    let mut paused = None;
+
+    loop {
+        // Pull the latest playback progress from the local audio source.
+        let r = sink.source.report();
+        let (seen, flush_epoch, new_volume, new_paused, feed) = {
+            let mut s = shared.lock();
+            if s.quit {
+                if let Some(v) = s.volume_wanted.take() {
+                    sink.set_volume(v);
+                }
+                return;
+            }
+            if epoch == Some(r.epoch) && (s.consumed != r.consumed || s.played != r.played) {
+                s.consumed = r.consumed;
+                s.played = r.played;
+                s.seq += 1;
+            }
+            let flush_epoch = (epoch != Some(s.epoch)).then_some(s.epoch);
+            let new_volume = s.volume_wanted.take();
+            if let Some(v) = new_volume {
+                s.volume = Some(v);
+            }
+            let want_paused = !(s.playing && s.pcm.is_some());
+            let new_paused = (paused != Some(want_paused)).then_some(want_paused);
+
+            let feed = s.pcm.clone().and_then(|pcm| {
+                let at = s.base + s.sent;
+                let left = s.total().saturating_sub(at);
+                let room = WINDOW.saturating_sub(s.sent.saturating_sub(s.consumed));
+                let n = left.min(room);
+                if n > 0 {
+                    s.sent += n;
+                    Some((pcm, at, n))
+                } else {
+                    None
+                }
+            });
+            (s.seq, flush_epoch, new_volume, new_paused, feed)
+        };
+
+        if let Some(ep) = flush_epoch {
+            epoch = Some(ep);
+            sink.source.flush(ep);
+        }
+        if let Some(v) = new_volume {
+            sink.set_volume(v);
+        }
+        if let Some(p) = new_paused {
+            paused = Some(p);
+            sink.source.set_paused(p);
+        }
+        if let Some((pcm, at, n)) = feed {
+            let (from, to) = (at as usize * FRAME, (at + n) as usize * FRAME);
+            let mut slice = &pcm[from..to];
+            while !slice.is_empty() {
+                let pushed = sink.source.push(slice);
+                if pushed == 0 {
+                    break;
+                }
+                slice = &slice[pushed * FRAME..];
+            }
+        }
+
+        let wait = sink.maintain().unwrap_or(Duration::from_secs(60));
+        shared.wait(seen, wait);
+    }
+}
+
+fn run_remote(shared: &Shared, targets: &[String], mut initial: Option<(String, TcpStream)>) {
     let me = crate::hostname();
     let mut conn = 0u64;
     loop {
         if shared.lock().quit {
             return;
         }
-        let (stream, name) = match connect(targets, &me) {
+        let connected = if let Some((target, stream)) = initial.take() {
+            match handshake(stream, &me) {
+                Ok(found) => Ok(found),
+                Err(_) => connect(targets, &me).map_err(|h| h.or(Some(target))),
+            }
+        } else {
+            connect(targets, &me)
+        };
+        let (stream, name) = match connected {
             Ok(found) => found,
             Err(hung_up) => {
                 let seen = {
@@ -210,6 +331,7 @@ fn run(shared: &Shared, targets: &[String]) {
                         Some(addr) => Link::HungUp(addr),
                         None => Link::Waiting(targets.first().cloned().unwrap_or_default()),
                     };
+                    s.seq += 1;
                     s.seq
                 };
                 shared.wait(seen, Duration::from_secs(1));
@@ -224,6 +346,7 @@ fn run(shared: &Shared, targets: &[String]) {
             s.rebase(at);
             s.conn = conn;
             s.link = Link::Connected(name);
+            s.seq += 1;
         }
         if let Ok(reader) = stream.try_clone() {
             thread::scope(|scope| {
@@ -242,51 +365,124 @@ fn run(shared: &Shared, targets: &[String]) {
         s.link = Link::Waiting(targets.first().cloned().unwrap_or_default());
         // Nothing to say about the volume until a listener does.
         s.volume = None;
+        s.seq += 1;
     }
 }
 
-/// The first of `targets` to greet us. Failing that, a target that took the
-/// connection and hung up, if any did.
-fn connect(targets: &[String], me: &str) -> Result<(TcpStream, String), Option<String>> {
-    let mut hung_up = None;
-    for target in targets {
-        let Ok(addrs) = target.to_socket_addrs() else {
+enum ConnectErr {
+    HungUp,
+    Other,
+}
+
+fn handshake(mut stream: TcpStream, me: &str) -> Result<(TcpStream, String), ConnectErr> {
+    let hello = (|| {
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(SILENCE_TIMEOUT))?;
+        stream.set_write_timeout(Some(SILENCE_TIMEOUT))?;
+        proto::write_hello(&mut stream, me)?;
+        proto::read_hello(&mut stream)
+    })();
+    match hello {
+        Ok(name) => Ok((stream, name)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Err(ConnectErr::HungUp)
+        }
+        Err(_) => Err(ConnectErr::Other),
+    }
+}
+
+fn connect_one(target: &str, me: &str, cancel: &AtomicBool) -> Result<(TcpStream, String), bool> {
+    let mut hung_up = false;
+    let Ok(addrs) = target.to_socket_addrs() else {
+        return Err(false);
+    };
+    for addr in addrs {
+        if cancel.load(Ordering::Acquire) {
+            return Err(false);
+        }
+        let Ok(stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
             continue;
         };
-        for addr in addrs {
-            let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
-                continue;
-            };
-            let hello = (|| {
-                stream.set_nodelay(true)?;
-                stream.set_read_timeout(Some(SILENCE_TIMEOUT))?;
-                stream.set_write_timeout(Some(SILENCE_TIMEOUT))?;
-                proto::write_hello(&mut stream, me)?;
-                proto::read_hello(&mut stream)
-            })();
-            match hello {
-                Ok(name) => return Ok((stream, name)),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::UnexpectedEof
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::InvalidData
-                    ) =>
-                {
-                    hung_up.get_or_insert_with(|| target.clone());
-                }
-                Err(_) => {}
-            }
+        if cancel.load(Ordering::Acquire) {
+            return Err(false);
+        }
+        match handshake(stream, me) {
+            Ok(found) => return Ok(found),
+            Err(ConnectErr::HungUp) => hung_up = true,
+            Err(ConnectErr::Other) => {}
         }
     }
     Err(hung_up)
 }
 
-fn read_reports(shared: &Shared, mut stream: TcpStream, conn: u64) {
+/// The first of `targets` to greet us, racing multiple targets with a brief
+/// stagger so preferred targets win on fast links while fallbacks (like
+/// `ssh -R` on localhost) do not wait out a full timeout.
+fn connect(targets: &[String], me: &str) -> Result<(TcpStream, String), Option<String>> {
+    if targets.len() <= 1 {
+        let Some(target) = targets.first() else {
+            return Err(None);
+        };
+        let cancel = AtomicBool::new(false);
+        return connect_one(target, me, &cancel).map_err(|hung_up| hung_up.then(|| target.clone()));
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let found = Arc::new(AtomicBool::new(false));
+    for (i, target) in targets.iter().enumerate() {
+        let target = target.clone();
+        let me = me.to_string();
+        let tx = tx.clone();
+        let found = found.clone();
+        thread::spawn(move || {
+            if i > 0 {
+                // Give earlier targets a brief head start before racing fallbacks.
+                let delay = TARGET_STAGGER * i as u32;
+                let start = Instant::now();
+                while start.elapsed() < delay {
+                    if found.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10).min(delay - start.elapsed()));
+                }
+            }
+            if found.load(Ordering::Acquire) {
+                return;
+            }
+            let result = connect_one(&target, &me, &found);
+            let _ = tx.send((target, result));
+        });
+    }
+    drop(tx);
+
+    let mut hung_up = None;
+    while let Ok((target, result)) = rx.recv() {
+        match result {
+            Ok(conn) => {
+                found.store(true, Ordering::Release);
+                return Ok(conn);
+            }
+            Err(true) => {
+                hung_up.get_or_insert(target);
+            }
+            Err(false) => {}
+        }
+    }
+    Err(hung_up)
+}
+
+fn read_reports(shared: &Shared, stream: TcpStream, conn: u64) {
+    let mut reader = BufReader::with_capacity(4096, stream);
     loop {
-        let report = Report::read(&mut stream);
+        let report = Report::read(&mut reader);
         let mut s = shared.lock();
         if s.conn != conn {
             return;
@@ -323,47 +519,71 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64) {
     let mut volume_sent = None;
     let mut paused = None;
     let mut last_write = Instant::now();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(WINDOW as usize * FRAME + 256);
 
     loop {
         out.clear();
-        let seen = {
+        let (seen, flush_cmd, vol_cmd, pause_cmd, audio_batch) = {
             let mut s = shared.lock();
             if s.quit || s.conn != conn {
                 return;
             }
-            if epoch != Some(s.epoch) {
+            let flush_cmd = (epoch != Some(s.epoch)).then(|| {
                 epoch = Some(s.epoch);
-                Cmd::Flush(s.epoch).encode(&mut out);
-            }
-            if let Some(wanted) = s.volume_wanted
-                && volume_sent != Some(wanted)
-            {
-                volume_sent = Some(wanted);
-                Cmd::Volume(wanted).encode(&mut out);
-            }
+                s.epoch
+            });
+            let vol_cmd = s
+                .volume_wanted
+                .filter(|&w| volume_sent != Some(w))
+                .inspect(|&w| {
+                    volume_sent = Some(w);
+                });
             let want_paused = !(s.playing && s.pcm.is_some());
-            if paused != Some(want_paused) {
+            let pause_cmd = (paused != Some(want_paused)).then(|| {
                 paused = Some(want_paused);
-                Cmd::Pause(want_paused).encode(&mut out);
-            }
-            // Audio is queued even while paused, so resuming is instant.
-            if let Some(pcm) = s.pcm.clone() {
+                want_paused
+            });
+            // Reserve the frame range under the lock, then copy PCM into `out`
+            // after releasing it. Audio is queued even while paused so resuming
+            // is instant.
+            let audio_batch = s.pcm.clone().and_then(|pcm| {
+                let start = s.base + s.sent;
+                let mut total_n = 0u64;
                 loop {
                     let at = s.base + s.sent;
-                    let left = s.total() - at;
+                    let left = s.total().saturating_sub(at);
                     let room = WINDOW.saturating_sub(s.sent.saturating_sub(s.consumed));
                     let n = left.min(CHUNK);
                     if n == 0 || n > room {
                         break;
                     }
-                    let (from, to) = (at as usize * FRAME, (at + n) as usize * FRAME);
-                    proto::encode_audio(&mut out, &pcm[from..to]);
                     s.sent += n;
+                    total_n += n;
                 }
-            }
-            s.seq
+                (total_n > 0).then_some((pcm, start, total_n))
+            });
+            (s.seq, flush_cmd, vol_cmd, pause_cmd, audio_batch)
         };
+
+        if let Some(ep) = flush_cmd {
+            Cmd::Flush(ep).encode(&mut out);
+        }
+        if let Some(v) = vol_cmd {
+            Cmd::Volume(v).encode(&mut out);
+        }
+        if let Some(p) = pause_cmd {
+            Cmd::Pause(p).encode(&mut out);
+        }
+        if let Some((pcm, start, total_n)) = audio_batch {
+            let mut off = 0u64;
+            while off < total_n {
+                let n = (total_n - off).min(CHUNK);
+                let at = start + off;
+                let (from, to) = (at as usize * FRAME, (at + n) as usize * FRAME);
+                proto::encode_audio(&mut out, &pcm[from..to]);
+                off += n;
+            }
+        }
 
         if out.is_empty() && last_write.elapsed() > Duration::from_secs(1) {
             Cmd::Ping.encode(&mut out);
@@ -566,6 +786,54 @@ mod tests {
         wait_for("the saved volume", Duration::from_secs(5), || {
             second.status().volume == Some(40)
         });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn races_fallback_target_without_waiting_out_stalled_first_target() {
+        // First target accepts TCP but never responds (simulates silent drop/hang).
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_addr = stalled.local_addr().unwrap().to_string();
+        let _hold = thread::spawn(move || {
+            let _accepted = stalled.accept();
+            thread::sleep(Duration::from_secs(5));
+        });
+
+        let good_addr = listen::spawn_local(true).unwrap().to_string();
+        let start = Instant::now();
+        let player = Player::new(vec![stalled_addr, good_addr]);
+        wait_for("fallback connection", Duration::from_secs(5), || {
+            matches!(player.status().link, Link::Connected(_))
+        });
+        // Must beat the 1500 ms per-target timeout by a wide margin.
+        assert!(
+            start.elapsed() < Duration::from_millis(800),
+            "fallback took {:?} instead of racing",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn local_sink_plays_seeks_and_flushes_volume_on_drop() {
+        let dir = std::env::temp_dir().join(format!("sshound-local-{}", std::process::id()));
+        let file = dir.join("volume");
+
+        let sink = listen::LocalSink::open_null_saving(file.clone()).unwrap();
+        let player = Player::local(sink);
+        assert_eq!(player.status().volume, Some(100));
+        player.load(tone(0.5));
+        wait_for("local playback", Duration::from_secs(5), || {
+            player.status().pos > 0
+        });
+        player.set_volume(55);
+        // Dropping immediately inside the debounce window must still persist volume.
+        drop(player);
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "55");
+
+        let sink2 = listen::LocalSink::open_null_saving(file.clone()).unwrap();
+        let player2 = Player::local(sink2);
+        assert_eq!(player2.status().volume, Some(55));
+        drop(player2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

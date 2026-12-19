@@ -160,28 +160,46 @@ fn play(args: Vec<OsString>) -> Result<()> {
     }
 
     let to = to.or_else(|| std::env::var("SSHOUND_TO").ok().filter(|s| !s.is_empty()));
-    let targets = if here {
+    let mut preflight = None;
+    let remote = if here {
         None
     } else if let Some(to) = to {
-        Some(vec![with_port(&to)])
+        Some((vec![with_port(&to)], None))
     } else if let Some(ip) = ssh_client() {
         // The listener binds localhost too, so an `ssh -R` tunnel works where
         // the client is not directly reachable.
-        Some(vec![
-            SocketAddr::new(ip, proto::PORT).to_string(),
-            format!("127.0.0.1:{}", proto::PORT),
-        ])
+        Some((
+            vec![
+                SocketAddr::new(ip, proto::PORT).to_string(),
+                format!("127.0.0.1:{}", proto::PORT),
+            ],
+            None,
+        ))
     } else {
-        // Some terminals reach this machine without going through ssh. If the
-        // one you are at is listening over Tailscale, it is among the devices
-        // this machine is talking to.
-        tailnet::find_listener(proto::PORT).map(|addr| vec![addr.to_string()])
+        // Some terminals reach this machine without going through ssh. Start
+        // decoding the first file immediately while probing active Tailscale
+        // peers so discovery does not delay playback startup.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let first = files[0].clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(decode::decode(&first));
+        });
+        preflight = Some(rx);
+        tailnet::find_listener(proto::PORT).map(|(addr, stream)| {
+            let target = addr.to_string();
+            (vec![target.clone()], Some((target, stream)))
+        })
     };
 
-    match targets {
-        Some(targets) => ui::run(files, player::Player::new(targets), None),
+    match remote {
+        Some((targets, initial)) => ui::run(
+            files,
+            player::Player::with_initial(targets, initial),
+            None,
+            preflight,
+        ),
         None => {
-            let addr = listen::spawn_local(false).with_context(|| {
+            let sink = listen::LocalSink::open(false).with_context(|| {
                 let found = if here {
                     ""
                 } else {
@@ -194,8 +212,9 @@ fn play(args: Vec<OsString>) -> Result<()> {
             })?;
             ui::run(
                 files,
-                player::Player::new(vec![addr.to_string()]),
+                player::Player::local(sink),
                 Some(hostname()),
+                preflight,
             )
         }
     }
@@ -226,6 +245,12 @@ fn with_port(to: &str) -> String {
 
 /// This machine's short hostname, for showing at the other end.
 pub fn hostname() -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        && let Some(short) = name.trim().split('.').next().filter(|s| !s.is_empty())
+    {
+        return short.to_string();
+    }
     Command::new("hostname")
         .output()
         .ok()
