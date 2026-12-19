@@ -57,10 +57,45 @@ pub fn read_hello(r: &mut impl Read) -> io::Result<String> {
         .collect())
 }
 
+/// Borrowed view of a decoded command backed by a reusable caller buffer.
+#[derive(Debug, PartialEq)]
+pub enum WireCmd<'a> {
+    Audio(&'a [u8]),
+    Flush(u32),
+    Pause(bool),
+    Volume(u8),
+    Ping,
+}
+
+impl<'a> WireCmd<'a> {
+    /// Read the next framed command into `buf`, reusing its capacity across reads.
+    pub fn read(r: &mut impl Read, buf: &'a mut Vec<u8>) -> io::Result<WireCmd<'a>> {
+        let mut head = [0u8; 5];
+        r.read_exact(&mut head)?;
+        let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        if len > MAX_PAYLOAD {
+            return Err(bad("oversized message"));
+        }
+        buf.resize(len, 0);
+        r.read_exact(buf)?;
+        match (head[0], len) {
+            (T_AUDIO, n) if n % FRAME == 0 => Ok(WireCmd::Audio(&buf[..n])),
+            (T_FLUSH, 4) => Ok(WireCmd::Flush(u32::from_le_bytes([
+                buf[0], buf[1], buf[2], buf[3],
+            ]))),
+            (T_PAUSE, 1) => Ok(WireCmd::Pause(buf[0] != 0)),
+            (T_VOLUME, 1) => Ok(WireCmd::Volume(buf[0].min(100))),
+            (T_PING, 0) => Ok(WireCmd::Ping),
+            _ => Err(bad("malformed message")),
+        }
+    }
+}
+
 /// Player → listener.
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
     /// PCM to append to the listener's queue.
+    #[allow(dead_code)]
     Audio(Vec<u8>),
     /// Drop everything queued and start a new epoch (sent on seek).
     Flush(u32),
@@ -101,25 +136,16 @@ impl Cmd {
         }
     }
 
+    #[cfg(test)]
     pub fn read(r: &mut impl Read) -> io::Result<Cmd> {
-        let mut head = [0u8; 5];
-        r.read_exact(&mut head)?;
-        let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
-        if len > MAX_PAYLOAD {
-            return Err(bad("oversized message"));
-        }
-        let mut body = vec![0u8; len];
-        r.read_exact(&mut body)?;
-        match (head[0], len) {
-            (T_AUDIO, n) if n % FRAME == 0 => Ok(Cmd::Audio(body)),
-            (T_FLUSH, 4) => Ok(Cmd::Flush(u32::from_le_bytes([
-                body[0], body[1], body[2], body[3],
-            ]))),
-            (T_PAUSE, 1) => Ok(Cmd::Pause(body[0] != 0)),
-            (T_VOLUME, 1) => Ok(Cmd::Volume(body[0].min(100))),
-            (T_PING, 0) => Ok(Cmd::Ping),
-            _ => Err(bad("malformed message")),
-        }
+        let mut buf = Vec::new();
+        Ok(match WireCmd::read(r, &mut buf)? {
+            WireCmd::Audio(pcm) => Cmd::Audio(pcm.to_vec()),
+            WireCmd::Flush(epoch) => Cmd::Flush(epoch),
+            WireCmd::Pause(on) => Cmd::Pause(on),
+            WireCmd::Volume(v) => Cmd::Volume(v),
+            WireCmd::Ping => Cmd::Ping,
+        })
     }
 }
 
