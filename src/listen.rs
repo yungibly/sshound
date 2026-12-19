@@ -94,7 +94,111 @@ pub fn run(opts: Opts) -> Result<()> {
     Ok(())
 }
 
+/// Direct in-process audio sink for local playback (`--here` or fallback),
+/// bypassing TCP framing and avoiding double-opening the audio output.
+pub struct LocalSink {
+    pub source: Shared,
+    output: Output,
+    null: bool,
+    volume_file: Option<PathBuf>,
+    idle_since: Option<Instant>,
+    output_running: bool,
+    last_reopen: Instant,
+    pending_volume: Option<(u8, Instant)>,
+}
+
+impl LocalSink {
+    /// Open local audio output once and load the saved volume.
+    pub fn open(null: bool) -> Result<LocalSink> {
+        Self::open_with_file(null, volume_file().filter(|_| !null))
+    }
+
+    #[cfg(test)]
+    pub fn open_null_saving(file: PathBuf) -> Result<LocalSink> {
+        Self::open_with_file(true, Some(file))
+    }
+
+    fn open_with_file(null: bool, volume_file: Option<PathBuf>) -> Result<LocalSink> {
+        let source: Shared = Arc::new(Source::new());
+        source.set_volume(load_volume(volume_file.as_deref()));
+        let output = Output::open(source.clone(), null)?;
+        Ok(LocalSink {
+            source,
+            output,
+            null,
+            volume_file,
+            idle_since: None,
+            output_running: false,
+            last_reopen: Instant::now(),
+            pending_volume: None,
+        })
+    }
+
+    pub fn set_volume(&mut self, percent: u8) {
+        self.source.set_volume(percent);
+        self.pending_volume = Some((percent, Instant::now()));
+    }
+
+    /// Keep output device state and debounced volume saves up to date.
+    /// Returns the max sleep duration before the next maintenance tick is needed.
+    pub fn maintain(&mut self) -> Option<Duration> {
+        let mut next_due: Option<Duration> = None;
+        if let Some((percent, at)) = self.pending_volume {
+            let elapsed = at.elapsed();
+            if elapsed >= VOLUME_SAVE_DEBOUNCE {
+                self.pending_volume = None;
+                if let Some(path) = &self.volume_file {
+                    let _ = save_volume(path, percent);
+                }
+            } else {
+                next_due = Some(VOLUME_SAVE_DEBOUNCE - elapsed);
+            }
+        }
+
+        let wanted = self.source.wants_output();
+        let healthy = self.output.healthy();
+        if !healthy && self.last_reopen.elapsed() > Duration::from_secs(1) {
+            self.last_reopen = Instant::now();
+            if let Ok(fresh) = Output::open(self.source.clone(), self.null) {
+                self.output = fresh;
+                self.output_running = false;
+            }
+        }
+        if wanted {
+            self.idle_since = None;
+            self.output.set_running(true);
+            self.output_running = true;
+        } else if self.idle_since.get_or_insert_with(Instant::now).elapsed()
+            > Duration::from_secs(1)
+        {
+            self.output.set_running(false);
+            self.output_running = false;
+        }
+
+        if wanted || self.output_running || !healthy {
+            let active = Duration::from_millis(25);
+            next_due = Some(next_due.map_or(active, |d| d.min(active)));
+        }
+        next_due
+    }
+
+    pub fn flush_volume(&mut self) {
+        if let Some((percent, _)) = self.pending_volume.take()
+            && let Some(path) = &self.volume_file
+        {
+            let _ = save_volume(path, percent);
+        }
+    }
+}
+
+impl Drop for LocalSink {
+    fn drop(&mut self) {
+        self.flush_volume();
+    }
+}
+
 /// Start a private listener on localhost for playing on this machine.
+#[cfg(test)]
 pub fn spawn_local(null: bool) -> Result<SocketAddr> {
     // The same volume as `sshound listen` keeps, so that playing here sounds
     // the same as playing from elsewhere.
@@ -107,6 +211,7 @@ pub fn spawn_null_saving(file: PathBuf) -> Result<SocketAddr> {
     spawn_private(true, Some(file))
 }
 
+#[cfg(test)]
 fn spawn_private(null: bool, volume_file: Option<PathBuf>) -> Result<SocketAddr> {
     Output::open(Arc::new(Source::new()), null)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;

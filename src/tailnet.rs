@@ -38,10 +38,11 @@ pub fn addrs() -> Vec<IpAddr> {
 }
 
 /// A listener on one of the Tailscale devices this machine has been talking
-/// to in the last few minutes. The machine you are sitting at is one of them
-/// whenever your terminal session runs over Tailscale, even when the session
-/// does not come through ssh (and so leaves no `$SSH_CONNECTION`).
-pub fn find_listener(port: u16) -> Option<SocketAddr> {
+/// to in the last few minutes, along with the already-open TCP connection to it.
+/// The machine you are sitting at is one of them whenever your terminal session
+/// runs over Tailscale, even when the session does not come through ssh (and so
+/// leaves no `$SSH_CONNECTION`).
+pub fn find_listener(port: u16) -> Option<(SocketAddr, TcpStream)> {
     let peers: Vec<SocketAddr> = active_peers()
         .into_iter()
         .map(|ip| SocketAddr::new(ip, port))
@@ -83,15 +84,18 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The first of `addrs` to accept a TCP connection within `timeout`. They are
-/// all tried at once; the connections are closed straight away.
-fn first_answer(addrs: &[SocketAddr], timeout: Duration) -> Option<SocketAddr> {
+/// The first of `addrs` to accept a TCP connection within `timeout`, returning
+/// the open stream so the caller can speak the protocol on it immediately.
+/// All addresses are tried at once; losing connections are closed on drop.
+fn first_answer(addrs: &[SocketAddr], timeout: Duration) -> Option<(SocketAddr, TcpStream)> {
     let (tx, rx) = mpsc::channel();
     for &addr in addrs {
         let tx = tx.clone();
         thread::spawn(move || {
-            let answered = TcpStream::connect_timeout(&addr, timeout).is_ok();
-            let _ = tx.send(answered.then_some(addr));
+            let answer = TcpStream::connect_timeout(&addr, timeout)
+                .ok()
+                .map(|stream| (addr, stream));
+            let _ = tx.send(answer);
         });
     }
     drop(tx);
@@ -138,12 +142,15 @@ mod tests {
             l.local_addr().unwrap()
         };
         let timeout = Duration::from_secs(5);
-        assert_eq!(first_answer(&[closed, open], timeout), Some(open));
+        assert_eq!(
+            first_answer(&[closed, open], timeout).map(|(addr, _)| addr),
+            Some(open)
+        );
 
         // Gives up as soon as everything has refused, without waiting out the timeout.
         let start = Instant::now();
-        assert_eq!(first_answer(&[closed], timeout), None);
-        assert_eq!(first_answer(&[], timeout), None);
+        assert!(first_answer(&[closed], timeout).is_none());
+        assert!(first_answer(&[], timeout).is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

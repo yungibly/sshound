@@ -62,12 +62,23 @@ struct Picture {
     file: usize,
     load: u64,
     view: std::mem::Discriminant<View>,
-    clock: String,
+    clock: (u64, u8),
     head: usize,
     playing: bool,
     link: Link,
     /// The level, and whether it is lit.
     volume: Option<(u8, bool)>,
+}
+
+/// Numeric key matching what `clock(frames, total)` renders, without allocating.
+fn clock_key(frames: u64, total: u64) -> (u64, u8) {
+    let rate = RATE as u64;
+    let secs = frames / rate;
+    if total > 0 && total < 10 * rate {
+        (secs, (frames % rate * 10 / rate) as u8)
+    } else {
+        (secs, u8::MAX)
+    }
 }
 
 enum View {
@@ -98,7 +109,14 @@ struct App {
 }
 
 /// `here` is this machine's name if `player` plays through its own speakers.
-pub fn run(files: Vec<PathBuf>, player: Player, here: Option<String>) -> Result<()> {
+/// `preflight` is an optional already-started decode of `files[0]` launched
+/// concurrently with listener discovery.
+pub fn run(
+    files: Vec<PathBuf>,
+    player: Player,
+    here: Option<String>,
+    preflight: Option<Receiver<Result<Track>>>,
+) -> Result<()> {
     let mut terminal = ratatui::init();
     // ratatui's panic hook restores the screen; make sure the mouse goes back too.
     let hook = std::panic::take_hook();
@@ -124,7 +142,7 @@ pub fn run(files: Vec<PathBuf>, player: Player, here: Option<String>) -> Result<
         scrubbing: false,
         quit: false,
     };
-    let result = app.run(&mut terminal);
+    let result = app.run(&mut terminal, preflight);
 
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
@@ -132,20 +150,46 @@ pub fn run(files: Vec<PathBuf>, player: Player, here: Option<String>) -> Result<
 }
 
 impl App {
-    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        self.open(0);
+    fn run(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        preflight: Option<Receiver<Result<Track>>>,
+    ) -> Result<()> {
+        if let Some(rx) = preflight {
+            self.idx = 0;
+            self.view = View::Loading;
+            self.bars.clear();
+            self.player.unload();
+            self.load_id += 1;
+            let (id, done) = (self.load_id, self.decoded.0.clone());
+            thread::spawn(move || {
+                if let Ok(res) = rx.recv() {
+                    let _ = done.send((id, res));
+                }
+            });
+        } else {
+            self.open(0);
+        }
         let mut shown = None;
+        let mut cached_seq = None;
+        let mut cached_status = self.player.status();
         while !self.quit {
             self.tick();
+            // Only clone Status (with its Link String) when Player state changed.
+            let seq = self.player.seq();
+            if cached_seq != Some(seq) {
+                cached_status = self.player.status();
+                cached_seq = Some(seq);
+            }
             // Redraw only when the picture would differ, so that a paused or
             // slowly moving player sends nothing down the ssh connection.
-            let status = self.player.status();
-            let picture = self.picture(terminal.size()?, &status);
+            let picture = self.picture(terminal.size()?, &cached_status);
             if shown.as_ref() != Some(&picture) {
-                terminal.draw(|frame| self.draw(frame, &status))?;
+                terminal.draw(|frame| self.draw(frame, &cached_status))?;
                 shown = Some(picture);
             }
-            if event::poll(Duration::from_millis(50))? {
+            let poll_for = self.poll_interval(&cached_status);
+            if event::poll(poll_for)? {
                 loop {
                     match event::read()? {
                         Event::Key(key) => self.on_key(key),
@@ -159,6 +203,21 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn poll_interval(&self, status: &Status) -> Duration {
+        if matches!(self.view, View::Loading) || self.volume_lit() {
+            Duration::from_millis(16)
+        } else if status.playing && matches!(self.view, View::Ready(_)) {
+            let total = self.frames();
+            if total > 0 && total < 10 * RATE as u64 {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(50)
+            }
+        } else {
+            Duration::from_millis(250)
+        }
     }
 
     fn open(&mut self, idx: usize) {
@@ -226,7 +285,7 @@ impl App {
             file: self.idx,
             load: self.load_id,
             view: std::mem::discriminant(&self.view),
-            clock: clock(status.pos, total),
+            clock: clock_key(status.pos, total),
             head: head(status, total, bar_count(wave_width(size.width))),
             playing: status.playing,
             link: status.link.clone(),
