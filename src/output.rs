@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use anyhow::Result;
 use crate::proto::RATE;
 use crate::source::Source;
 
-pub type Shared = Arc<Mutex<Source>>;
+pub type Shared = Arc<Source>;
 
 pub struct Output(Inner);
 
@@ -41,7 +41,7 @@ impl Output {
     /// machine) go idle while playback is paused.
     pub fn set_running(&mut self, on: bool) {
         match &mut self.0 {
-            Inner::Pump(p) => p.run.store(on, Ordering::Relaxed),
+            Inner::Pump(p) => p.set_running(on),
             #[cfg(target_os = "macos")]
             Inner::Device(d) => d.set_running(on),
         }
@@ -57,10 +57,14 @@ impl Output {
     }
 }
 
+struct PumpCtrl {
+    run: bool,
+    stop: bool,
+}
+
 /// Pulls from the source in real time and writes s16le to a child process.
 struct Pump {
-    run: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    ctrl: Arc<(Mutex<PumpCtrl>, Condvar)>,
     failed: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     child: Option<Child>,
@@ -68,10 +72,15 @@ struct Pump {
 
 impl Pump {
     fn start(source: Shared, mut child: Option<Child>) -> Pump {
-        let run = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
+        let ctrl = Arc::new((
+            Mutex::new(PumpCtrl {
+                run: false,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
         let failed = Arc::new(AtomicBool::new(false));
-        let (run2, stop2, failed2) = (run.clone(), stop.clone(), failed.clone());
+        let (ctrl2, failed2) = (ctrl.clone(), failed.clone());
         let mut pipe = child.as_mut().and_then(|c| c.stdin.take());
 
         let thread = thread::spawn(move || {
@@ -87,16 +96,25 @@ impl Pump {
             let mut bytes = Vec::with_capacity(frames * 4);
             let mut due = Instant::now();
 
-            while !stop2.load(Ordering::Relaxed) {
-                if !run2.load(Ordering::Relaxed) {
-                    thread::sleep(TICK * 2);
-                    due = Instant::now();
-                    continue;
+            loop {
+                {
+                    let (lock, cv) = &*ctrl2;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.stop {
+                        break;
+                    }
+                    if !state.run {
+                        while !state.run && !state.stop {
+                            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if state.stop {
+                            break;
+                        }
+                        due = Instant::now();
+                    }
                 }
-                match source.lock() {
-                    Ok(mut s) => s.fill(&mut samples, 2, RATE, latency),
-                    Err(_) => break,
-                }
+
+                source.fill(&mut samples, 2, RATE, latency);
                 if let Some(pipe) = &mut pipe {
                     bytes.clear();
                     for s in &samples {
@@ -120,18 +138,33 @@ impl Pump {
         });
 
         Pump {
-            run,
-            stop,
+            ctrl,
             failed,
             thread: Some(thread),
             child,
+        }
+    }
+
+    fn set_running(&self, on: bool) {
+        let (lock, cv) = &*self.ctrl;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.run != on {
+            state.run = on;
+            if on {
+                cv.notify_one();
+            }
         }
     }
 }
 
 impl Drop for Pump {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        {
+            let (lock, cv) = &*self.ctrl;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.stop = true;
+            cv.notify_one();
+        }
         // Killing the player first unblocks the thread if it is stuck writing to it.
         if let Some(child) = &mut self.child {
             let _ = child.kill();
@@ -221,10 +254,7 @@ mod mac {
                     let ts = info.timestamp();
                     let ahead = ts.playback.saturating_duration_since(ts.callback);
                     let latency = (ahead.as_secs_f64() * rate as f64) as u64;
-                    match source.lock() {
-                        Ok(mut s) => s.fill(data, channels, rate, latency),
-                        Err(_) => data.fill(0.0),
-                    }
+                    source.fill(data, channels, rate, latency);
                 },
                 move |err: cpal::Error| match err.kind() {
                     // The stream carries on through these (it follows the

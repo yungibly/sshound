@@ -1,24 +1,31 @@
 //! `sshound listen`: accept players and play what they send.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
 use crate::output::{Output, Shared};
-use crate::proto::{self, Cmd, Report};
+use crate::proto::{self, FRAME, Report, WireCmd};
 use crate::source::{MAX_QUEUE, Source};
 
 const MAX_PLAYERS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Volume in percent until one has been set.
 const DEFAULT_VOLUME: u8 = 100;
+
+/// Position report interval during active playback (20 Hz).
+const REPORT_INTERVAL: Duration = Duration::from_millis(50);
+/// Keepalive report interval while nothing is changing.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
+/// Coalesce rapid volume adjustments before writing to disk.
+const VOLUME_SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
 
 pub struct Opts {
     pub port: u16,
@@ -35,6 +42,14 @@ struct Server {
     /// Where the volume is kept between players; none when discarding audio.
     volume_file: Option<PathBuf>,
 }
+
+struct Wake {
+    seq: u64,
+    done: bool,
+    pending_volume: Option<(u8, Instant)>,
+}
+
+type WakeSignal = Arc<(Mutex<Wake>, Condvar)>;
 
 /// Run the listener in the foreground until killed.
 pub fn run(opts: Opts) -> Result<()> {
@@ -55,8 +70,7 @@ pub fn run(opts: Opts) -> Result<()> {
     };
 
     // Fail now, not on the first connection, if there is nothing to play through.
-    Output::open(Arc::new(Mutex::new(Source::new())), opts.null)
-        .context("cannot open audio output")?;
+    Output::open(Arc::new(Source::new()), opts.null).context("cannot open audio output")?;
 
     let server = Server {
         name: crate::hostname(),
@@ -94,7 +108,7 @@ pub fn spawn_null_saving(file: PathBuf) -> Result<SocketAddr> {
 }
 
 fn spawn_private(null: bool, volume_file: Option<PathBuf>) -> Result<SocketAddr> {
-    Output::open(Arc::new(Mutex::new(Source::new())), null)?;
+    Output::open(Arc::new(Source::new()), null)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let addr = listener.local_addr()?;
     let server = Server {
@@ -143,30 +157,42 @@ fn serve(mut stream: TcpStream, server: &Server) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
 
-    let source: Shared = Arc::new(Mutex::new(Source::new()));
+    let source: Shared = Arc::new(Source::new());
     // Read afresh for every player: another process may have changed it.
-    source
-        .lock()
-        .expect("audio source lock")
-        .set_volume(load_volume(server.volume_file.as_deref()));
+    source.set_volume(load_volume(server.volume_file.as_deref()));
     let output = Output::open(source.clone(), server.null).context("cannot open audio output")?;
     proto::write_hello(&mut stream, &server.name)?;
     if server.log {
         eprintln!("+ {peer}");
     }
 
-    let done = Arc::new(AtomicBool::new(false));
+    let wake: WakeSignal = Arc::new((
+        Mutex::new(Wake {
+            seq: 0,
+            done: false,
+            pending_volume: None,
+        }),
+        Condvar::new(),
+    ));
     let keeper = {
-        let (stream, source, done, null) = (
+        let (stream, source, wake, null, volume_file, log) = (
             stream.try_clone()?,
             source.clone(),
-            done.clone(),
+            wake.clone(),
             server.null,
+            server.volume_file.clone(),
+            server.log,
         );
-        thread::spawn(move || keep(stream, source, output, null, done))
+        thread::spawn(move || keep(stream, source, output, null, volume_file, log, wake))
     };
-    let result = receive(&mut stream, &source, server);
-    done.store(true, Ordering::Relaxed);
+    let result = receive(&mut stream, &source, &wake);
+    {
+        let (lock, cv) = &*wake;
+        let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
+        w.done = true;
+        w.seq += 1;
+        cv.notify_all();
+    }
     let _ = keeper.join();
     if server.log {
         eprintln!("- {peer}");
@@ -174,12 +200,20 @@ fn serve(mut stream: TcpStream, server: &Server) -> Result<()> {
     result
 }
 
+fn notify_wake(wake: &WakeSignal, update: impl FnOnce(&mut Wake)) {
+    let (lock, cv) = &**wake;
+    let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
+    update(&mut w);
+    w.seq += 1;
+    cv.notify_all();
+}
+
 /// Apply the player's commands until it goes away.
-fn receive(stream: &mut TcpStream, source: &Shared, server: &Server) -> Result<()> {
-    let lock = || source.lock().expect("audio source lock");
-    let mut save_failed = false;
+fn receive(stream: &mut TcpStream, source: &Shared, wake: &WakeSignal) -> Result<()> {
+    let mut reader = BufReader::with_capacity(16 * 1024, stream);
+    let mut scratch = Vec::with_capacity(4096);
     loop {
-        let cmd = match Cmd::read(stream) {
+        let cmd = match WireCmd::read(&mut reader, &mut scratch) {
             Ok(cmd) => cmd,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e)
@@ -193,76 +227,167 @@ fn receive(stream: &mut TcpStream, source: &Shared, server: &Server) -> Result<(
             Err(e) => return Err(e.into()),
         };
         match cmd {
-            Cmd::Audio(pcm) => {
+            WireCmd::Audio(mut pcm) => {
                 // A well-behaved player never gets close to this; just stop reading until
                 // there is room.
                 let waiting = Instant::now();
-                while lock().queued() > MAX_QUEUE {
-                    anyhow::ensure!(waiting.elapsed() < Duration::from_secs(60), "queue stuck");
-                    thread::sleep(Duration::from_millis(5));
-                }
-                lock().push(&pcm);
-            }
-            Cmd::Flush(epoch) => lock().flush(epoch),
-            Cmd::Pause(on) => lock().set_paused(on),
-            Cmd::Volume(v) => {
-                lock().set_volume(v);
-                if let Some(path) = &server.volume_file
-                    && let Err(e) = save_volume(path, v)
-                    && server.log
-                    && !save_failed
-                {
-                    save_failed = true;
-                    eprintln!("cannot save the volume in {}: {e}", path.display());
+                while !pcm.is_empty() {
+                    while source.queued() > MAX_QUEUE {
+                        anyhow::ensure!(waiting.elapsed() < Duration::from_secs(60), "queue stuck");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let pushed = source.push(pcm);
+                    if pushed == 0 {
+                        anyhow::ensure!(waiting.elapsed() < Duration::from_secs(60), "queue stuck");
+                        thread::sleep(Duration::from_millis(5));
+                    } else {
+                        pcm = &pcm[pushed * FRAME..];
+                    }
                 }
             }
-            Cmd::Ping => {}
+            WireCmd::Flush(epoch) => {
+                source.flush(epoch);
+                notify_wake(wake, |_| {});
+            }
+            WireCmd::Pause(on) => {
+                source.set_paused(on);
+                notify_wake(wake, |_| {});
+            }
+            WireCmd::Volume(v) => {
+                source.set_volume(v);
+                notify_wake(wake, |w| w.pending_volume = Some((v, Instant::now())));
+            }
+            WireCmd::Ping => {}
         }
     }
 }
 
-/// Report the playhead back to the player and keep the output device in step
-/// with what is wanted: running while there is something to play, stopped
-/// after a moment of pause, reopened if it breaks.
+/// Report the playhead back to the player, persist debounced volume changes,
+/// and keep the output device in step with what is wanted: running while there
+/// is something to play, stopped after a moment of pause, reopened if it breaks.
 fn keep(
     mut stream: TcpStream,
     source: Shared,
     mut output: Output,
     null: bool,
-    done: Arc<AtomicBool>,
+    volume_file: Option<PathBuf>,
+    log: bool,
+    wake: WakeSignal,
 ) {
     let mut last = Report::default();
     let mut last_sent: Option<Instant> = None;
     let mut idle_since: Option<Instant> = None;
+    let mut output_running = false;
     let mut last_reopen = Instant::now();
+    let mut save_failed = false;
 
-    while !done.load(Ordering::Relaxed) {
-        let (report, wanted) = match source.lock() {
-            Ok(s) => (s.report(), s.wants_output()),
-            Err(_) => break,
+    let mut flush_volume = |percent: u8| {
+        if let Some(path) = &volume_file
+            && let Err(e) = save_volume(path, percent)
+            && log
+            && !save_failed
+        {
+            save_failed = true;
+            eprintln!("cannot save the volume in {}: {e}", path.display());
+        }
+    };
+
+    loop {
+        let (done, seen, pending_volume) = {
+            let (lock, _) = &*wake;
+            let w = lock.lock().unwrap_or_else(|e| e.into_inner());
+            (w.done, w.seq, w.pending_volume)
         };
 
-        if !output.healthy() && last_reopen.elapsed() > Duration::from_secs(1) {
+        // Persist volume after a brief quiet period so rapid key repeats don't
+        // hammer the filesystem, and always flush before exiting.
+        let mut volume_due = None;
+        if let Some((percent, at)) = pending_volume {
+            let elapsed = at.elapsed();
+            if done || elapsed >= VOLUME_SAVE_DEBOUNCE {
+                let (lock, _) = &*wake;
+                let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if w.pending_volume == Some((percent, at)) {
+                    w.pending_volume = None;
+                }
+                drop(w);
+                flush_volume(percent);
+            } else {
+                volume_due = Some(VOLUME_SAVE_DEBOUNCE - elapsed);
+            }
+        }
+
+        if done {
+            break;
+        }
+
+        let report = source.report();
+        let wanted = source.wants_output();
+        let healthy = output.healthy();
+
+        if !healthy && last_reopen.elapsed() > Duration::from_secs(1) {
             last_reopen = Instant::now();
             if let Ok(fresh) = Output::open(source.clone(), null) {
                 output = fresh;
+                output_running = false;
             }
         }
+
         if wanted {
             idle_since = None;
             output.set_running(true);
+            output_running = true;
         } else if idle_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1) {
             output.set_running(false);
+            output_running = false;
         }
 
-        if report != last || last_sent.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
+        let now = Instant::now();
+        let since_sent = last_sent.map(|t| now.saturating_duration_since(t));
+        let urgent = last_sent.is_none()
+            || report.epoch != last.epoch
+            || report.volume != last.volume
+            || (report != last && source.queued() == 0 && report.played == report.consumed);
+        let due_report = report != last && since_sent.is_none_or(|d| d >= REPORT_INTERVAL);
+        let due_heartbeat = since_sent.is_none_or(|d| d >= HEARTBEAT_INTERVAL);
+
+        if urgent || due_report || due_heartbeat {
             if stream.write_all(&report.to_bytes()).is_err() {
                 break;
             }
             last = report;
-            last_sent = Some(Instant::now());
+            last_sent = Some(now);
         }
-        thread::sleep(Duration::from_millis(20));
+
+        // Compute the longest safe sleep: 50 ms while playing or draining,
+        // up to 500 ms (heartbeat) once paused and stopped, waking immediately
+        // if `receive` handles a command.
+        let mut wait = match last_sent {
+            Some(t) => HEARTBEAT_INTERVAL.saturating_sub(t.elapsed()),
+            None => REPORT_INTERVAL,
+        };
+        if wanted || output_running || !healthy {
+            wait = wait.min(REPORT_INTERVAL);
+        }
+        if let Some(due) = volume_due {
+            wait = wait.min(due);
+        }
+
+        if !wait.is_zero() {
+            let (lock, cv) = &*wake;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cv.wait_timeout_while(guard, wait, |w| w.seq == seen && !w.done);
+        }
+    }
+    // Flush any volume change that was still inside the debounce window when
+    // the connection broke.
+    let pending = {
+        let (lock, _) = &*wake;
+        let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
+        w.pending_volume.take().map(|(percent, _)| percent)
+    };
+    if let Some(percent) = pending {
+        flush_volume(percent);
     }
     // Unblocks `receive` if we are the one giving up.
     let _ = stream.shutdown(Shutdown::Both);
