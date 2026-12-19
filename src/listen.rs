@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::output::{Output, Shared};
-use crate::proto::{self, FRAME, Report, WireCmd};
+use crate::proto::{self, FRAME, OPUS_FRAME, Report, WireCmd};
 use crate::source::{MAX_QUEUE, Source};
 
 const MAX_PLAYERS: usize = 8;
@@ -317,6 +317,9 @@ fn notify_wake(wake: &WakeSignal, update: impl FnOnce(&mut Wake)) {
 fn receive(stream: &mut TcpStream, source: &Shared, wake: &WakeSignal) -> Result<()> {
     let mut reader = BufReader::with_capacity(16 * 1024, stream);
     let mut scratch = Vec::with_capacity(4096);
+    let mut opus_dec = None;
+    let mut opus_f32 = vec![0.0f32; OPUS_FRAME * 2];
+    let mut opus_frames = vec![[0i16; 2]; OPUS_FRAME];
     loop {
         let cmd = match WireCmd::read(&mut reader, &mut scratch) {
             Ok(cmd) => cmd,
@@ -350,8 +353,38 @@ fn receive(stream: &mut TcpStream, source: &Shared, wake: &WakeSignal) -> Result
                     }
                 }
             }
+            WireCmd::Opus { skip, keep, data } => {
+                let dec = opus_dec.get_or_insert_with(proto::new_opus_decoder);
+                let decoded = dec
+                    .decode(data, OPUS_FRAME, &mut opus_f32)
+                    .map_err(|e| anyhow::anyhow!("opus decode failed: {e:?}"))?;
+                let start = (skip as usize).min(decoded);
+                let end = (start + keep as usize).min(decoded);
+                let n = end - start;
+                for (i, frame) in opus_frames[..n].iter_mut().enumerate() {
+                    let base = (start + i) * 2;
+                    frame[0] = (opus_f32[base].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    frame[1] = (opus_f32[base + 1].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                }
+                let waiting = Instant::now();
+                let mut slice = &opus_frames[..n];
+                while !slice.is_empty() {
+                    while source.queued() > MAX_QUEUE {
+                        anyhow::ensure!(waiting.elapsed() < Duration::from_secs(60), "queue stuck");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let pushed = source.push_frames(slice);
+                    if pushed == 0 {
+                        anyhow::ensure!(waiting.elapsed() < Duration::from_secs(60), "queue stuck");
+                        thread::sleep(Duration::from_millis(5));
+                    } else {
+                        slice = &slice[pushed..];
+                    }
+                }
+            }
             WireCmd::Flush(epoch) => {
                 source.flush(epoch);
+                opus_dec = None;
                 notify_wake(wake, |_| {});
             }
             WireCmd::Pause(on) => {

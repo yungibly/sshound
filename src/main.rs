@@ -28,6 +28,7 @@ Player options:
                         this machine is talking to, if one is listening;
                         otherwise this machine.
   --here                play on this machine, without looking for a listener
+  --lossless            send uncompressed PCM instead of Opus over the network
 
 Listener options:
   --port N              port to listen on (default 7746)
@@ -132,8 +133,9 @@ fn listen(args: Vec<OsString>) -> Result<()> {
 }
 
 fn play(args: Vec<OsString>) -> Result<()> {
-    let (named, positional) = parse(args, &["--here"], &["--to"])?;
+    let (named, positional) = parse(args, &["--here", "--lossless"], &["--to"])?;
     let here = named.iter().any(|(name, _)| name == "--here");
+    let lossless = named.iter().any(|(name, _)| name == "--lossless");
     let to = named
         .into_iter()
         .filter(|(name, _)| name == "--to")
@@ -189,7 +191,7 @@ fn play(args: Vec<OsString>) -> Result<()> {
     match remote {
         Some((targets, initial)) => ui::run(
             files,
-            player::Player::with_initial(targets, initial),
+            player::Player::with_initial(targets, initial, lossless),
             None,
             preflight,
         ),
