@@ -9,10 +9,13 @@
 //! audio frames flow through a pre-allocated single-producer single-consumer
 //! atomic ring buffer, telemetry is published via a single-writer seqlock, and
 //! `fill` enters consumer state via `try_lock` (falling back to silence during
-//! the nanosecond window of a seek flush).
+//! the nanosecond window of a seek flush). The most it does for other threads is
+//! to unpark the one that reports the playhead, when it has something to say
+//! that should not wait for the next regular report.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Mutex, OnceLock};
+use std::thread::Thread;
 
 use crate::proto::{RATE, Report};
 
@@ -140,6 +143,9 @@ pub struct Source {
 
     // Guarded so `flush` can atomically reset consumer state while `fill` stays non-blocking.
     consumer: Mutex<Consumer>,
+
+    /// The thread to unpark when a report should go out at once.
+    keeper: OnceLock<Thread>,
 }
 
 #[inline]
@@ -240,7 +246,14 @@ impl Source {
             snap_consumed: AtomicU64::new(0),
             snap_played: AtomicU64::new(0),
             consumer: Mutex::new(Consumer::new()),
+            keeper: OnceLock::new(),
         }
+    }
+
+    /// Have `keeper` unparked as soon as the first frame since a flush has been
+    /// heard, and as soon as the last one queued has.
+    pub fn set_keeper(&self, keeper: Thread) {
+        let _ = self.keeper.set(keeper);
     }
 
     /// Append s16le stereo PCM frames. Returns the number of frames accepted.
@@ -440,9 +453,18 @@ impl Source {
         };
         c.marks.push(mark);
         let heard = c.out_total.saturating_sub(latency);
+        let before = c.played;
         // Held, not taken back, if the latency grows (another output device).
-        c.played = c.played.max(c.marks.played(heard));
+        c.played = before.max(c.marks.played(heard));
         self.publish_snapshot(c.epoch, c.consumed, c.played);
+
+        let started = before == 0 && c.played > 0;
+        let drained = queue.next == queue.end && c.played == c.consumed && c.played > before;
+        if (started || drained)
+            && let Some(keeper) = self.keeper.get()
+        {
+            keeper.unpark();
+        }
     }
 }
 
@@ -581,6 +603,36 @@ mod tests {
         }
         s.fill(&mut out, 2, RATE, 2880);
         assert_eq!(s.report().played, 1920);
+    }
+
+    #[test]
+    fn keeper_is_unparked_at_the_first_and_the_last_frame_heard() {
+        let unparked = || {
+            let start = std::time::Instant::now();
+            std::thread::park_timeout(std::time::Duration::from_millis(200));
+            start.elapsed() < std::time::Duration::from_millis(150)
+        };
+        let s = playing();
+        s.set_keeper(std::thread::current());
+        let mut out = vec![0f32; 2 * 480];
+        for epoch in 1..=2 {
+            s.flush(epoch);
+            s.push(&pcm(480 * 3, 1000));
+            s.fill(&mut out, 2, RATE, 480);
+            assert_eq!(s.report().played, 0);
+            assert!(!unparked(), "nothing heard yet");
+            s.fill(&mut out, 2, RATE, 480);
+            assert_eq!(s.report().played, 480);
+            assert!(unparked(), "the first frames are heard");
+            s.fill(&mut out, 2, RATE, 480);
+            assert_eq!(s.report().played, 960);
+            assert!(!unparked(), "in full flow");
+            s.fill(&mut out, 2, RATE, 480);
+            assert_eq!(s.report().played, 1440);
+            assert!(unparked(), "the last frames are heard");
+            s.fill(&mut out, 2, RATE, 480);
+            assert!(!unparked(), "nothing more to hear");
+        }
     }
 
     #[test]
