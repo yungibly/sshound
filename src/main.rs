@@ -11,7 +11,6 @@ use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
@@ -162,7 +161,9 @@ fn play(args: Vec<OsString>) -> Result<()> {
     }
 
     let to = to.or_else(|| std::env::var("SSHOUND_TO").ok().filter(|s| !s.is_empty()));
-    let mut preflight = None;
+    // Finding a listener, opening the audio device and setting up the terminal
+    // all take longer than decoding enough to start playing: do that meanwhile.
+    let first = decode::start(&files[0]);
     let remote = if here {
         None
     } else if let Some(to) = to {
@@ -178,14 +179,9 @@ fn play(args: Vec<OsString>) -> Result<()> {
             None,
         ))
     } else {
-        // Some terminals reach this machine without going through ssh. Start
-        // decoding the first file immediately while probing active Tailscale
-        // peers so discovery does not delay playback startup.
-        preflight = Some(decode::start(&files[0]));
-        tailnet::find_listener(proto::PORT).map(|(addr, stream)| {
-            let target = addr.to_string();
-            (vec![target.clone()], Some((target, stream)))
-        })
+        // Some terminals reach this machine without going through ssh.
+        tailnet::find_listener(proto::PORT)
+            .map(|(addr, stream)| (vec![addr.to_string()], Some(stream)))
     };
 
     match remote {
@@ -193,7 +189,7 @@ fn play(args: Vec<OsString>) -> Result<()> {
             files,
             player::Player::with_initial(targets, initial, lossless),
             None,
-            preflight,
+            first,
         ),
         None => {
             let sink = listen::LocalSink::open(false).with_context(|| {
@@ -207,12 +203,7 @@ fn play(args: Vec<OsString>) -> Result<()> {
                      use --to HOST to send it to a machine running `sshound listen`"
                 )
             })?;
-            ui::run(
-                files,
-                player::Player::local(sink),
-                Some(hostname()),
-                preflight,
-            )
+            ui::run(files, player::Player::local(sink), Some(hostname()), first)
         }
     }
 }
@@ -242,19 +233,14 @@ fn with_port(to: &str) -> String {
 
 /// This machine's short hostname, for showing at the other end.
 pub fn hostname() -> String {
-    #[cfg(target_os = "linux")]
-    if let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        && let Some(short) = name.trim().split('.').next().filter(|s| !s.is_empty())
-    {
-        return short.to_string();
-    }
-    Command::new("hostname")
-        .output()
-        .ok()
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .and_then(|name| name.trim().split('.').next().map(str::to_string))
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .split('.')
+        .next()
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "unknown".into())
+        .unwrap_or("unknown")
+        .to_string()
 }
 
 #[cfg(test)]

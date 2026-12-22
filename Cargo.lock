@@ -1746,6 +1746,7 @@ dependencies = [
  "cpal",
  "ratatui",
  "rubato",
+ "rustix",
  "rusty-opus",
  "symphonia",
 ]

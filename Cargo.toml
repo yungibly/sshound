@@ -10,6 +10,7 @@ anyhow = "1"
 audioadapter-buffers = "5"
 ratatui = "0.30"
 rubato = "5"
+rustix = { version = "1", default-features = false, features = ["system"] }
 rusty-opus = "1"
 symphonia = { version = "0.6", default-features = false, features = ["all-codecs", "all-formats", "opt-simd"] }
 

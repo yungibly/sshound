@@ -60,7 +60,7 @@ impl DecodeJob {
         Ok(res)
     }
 
-    #[cfg(test)]
+    /// Like `try_recv`, but waits up to `timeout` for the decode to get there.
     pub fn recv_timeout(
         &mut self,
         timeout: std::time::Duration,
