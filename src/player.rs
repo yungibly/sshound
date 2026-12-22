@@ -272,7 +272,7 @@ fn run_local(shared: &Shared, mut sink: LocalSink) {
                 }
                 return;
             }
-            if epoch == Some(r.epoch) && (s.consumed != r.consumed || s.played != r.played) {
+            if r.epoch == s.epoch && (s.consumed != r.consumed || s.played != r.played) {
                 s.consumed = r.consumed;
                 s.played = r.played;
                 s.seq += 1;
@@ -1298,6 +1298,25 @@ mod tests {
         assert_eq!(player2.status().volume, Some(55));
         drop(player2);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_short_sound_after_another_plays_in_full_locally() {
+        let dir = std::env::temp_dir().join(format!("sshound-short-{}", std::process::id()));
+        let sink = listen::LocalSink::open_null_saving(dir.join("volume")).unwrap();
+        let player = Player::local(sink);
+        for _ in 0..3 {
+            let start = Instant::now();
+            player.load(tone(0.4));
+            wait_for("track end", Duration::from_secs(5), || {
+                player.status().ended
+            });
+            // Not where the sound before it ended.
+            let heard = start.elapsed().as_secs_f64();
+            assert!(heard >= 0.35, "over after {heard:.3}s");
+        }
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
