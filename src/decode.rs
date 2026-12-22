@@ -18,12 +18,16 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 
 use anyhow::{Context, Result, bail};
-use audioadapter_buffers::direct::SequentialSliceOfVecs;
+use audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
-use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::audio::conv::{ConvertibleSample, FromSample, IntoSample};
+use symphonia::core::audio::sample::Sample;
+use symphonia::core::audio::{Audio, AudioBuffer, GenericAudioBufferRef};
+use symphonia::core::codecs::audio::well_known::CODEC_ID_PCM_S16LE;
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
@@ -369,10 +373,7 @@ fn try_symphonia(
         return Err(Some(tx));
     };
 
-    let estimated = track_info
-        .num_frames
-        .map(|n| ((n as u128 * RATE as u128) + (src_rate as u128 / 2)) / src_rate as u128)
-        .map(|n| n as u64);
+    let estimated = track_info.num_frames.map(|n| frames_at_48k(n, src_rate));
 
     let track = Track::new(estimated, cancel.clone());
     let mut emitter = Emitter::new(track, tx);
@@ -409,126 +410,86 @@ fn try_symphonia(
     }
 }
 
-fn decode_symphonia_direct(
-    format: &mut dyn symphonia::core::formats::FormatReader,
-    track_id: u32,
-    decoder: &mut dyn symphonia::core::codecs::audio::AudioDecoder,
-    cancel: &AtomicBool,
-    emitter: &mut Emitter,
-) -> Result<()> {
-    let mut interleaved: Vec<i16> = Vec::new();
-    let mut pcm: Vec<u8> = Vec::new();
+/// One packet's audio, before conversion to stereo frames.
+enum Samples<'a> {
+    /// 16-bit little-endian PCM exactly as it sits in the file.
+    S16le { data: &'a [u8], mono: bool },
+    /// Decoder output, one plane per channel, in the codec's own sample format.
+    Planar(GenericAudioBufferRef<'a>),
+}
 
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let packet = match format.next_packet() {
-            Ok(Some(packet)) => packet,
-            Ok(None) => return Ok(()),
-            Err(SymphError::ResetRequired) => {
-                decoder.reset();
-                continue;
+impl Samples<'_> {
+    /// Append every frame to `out` as `frame(left, right)`. Mono plays on both sides.
+    /// Spelling out the sample formats here lets each conversion loop vectorise,
+    /// which Symphonia's own any-channel-count copies do not.
+    fn append_to<T: ConvertibleSample, F>(&self, out: &mut Vec<F>, frame: impl Fn(T, T) -> F) {
+        match self {
+            Samples::S16le { data, mono: true } => {
+                out.extend(data.as_chunks().0.iter().map(|&s| {
+                    let s: T = i16::from_le_bytes(s).into_sample();
+                    frame(s, s)
+                }))
             }
-            Err(SymphError::IoError(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return Ok(());
+            Samples::S16le { data, mono: false } => {
+                out.extend(data.as_chunks().0.iter().map(|&[l0, l1, r0, r1]| {
+                    let (l, r) = (i16::from_le_bytes([l0, l1]), i16::from_le_bytes([r0, r1]));
+                    frame(l.into_sample(), r.into_sample())
+                }))
             }
-            Err(e) => return Err(e.into()),
-        };
-        if packet.track_id != track_id {
-            continue;
+            Samples::Planar(buf) => match buf {
+                GenericAudioBufferRef::U8(buf) => append_planes(buf, out, frame),
+                GenericAudioBufferRef::U16(buf) => append_planes(buf, out, frame),
+                GenericAudioBufferRef::U24(buf) => append_planes(buf, out, frame),
+                GenericAudioBufferRef::U32(buf) => append_planes(buf, out, frame),
+                GenericAudioBufferRef::S8(buf) => append_planes(buf, out, frame),
+                GenericAudioBufferRef::S16(buf) => append_planes(buf, out, frame),
+                GenericAudioBufferRef::S24(buf) => append_planes(buf, out, frame),
+                GenericAudioBufferRef::S32(buf) => append_planes(buf, out, frame),
+                GenericAudioBufferRef::F32(buf) => append_planes(buf, out, frame),
+                GenericAudioBufferRef::F64(buf) => append_planes(buf, out, frame),
+            },
         }
-        let buf = match decoder.decode(&packet) {
-            Ok(buf) => buf,
-            Err(SymphError::DecodeError(_)) => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let planes = buf.num_planes();
-        if planes == 0 || buf.is_empty() {
-            continue;
-        }
-        if planes > 2 {
-            bail!("multi-channel audio handled by ffmpeg");
-        }
-        interleaved.clear();
-        buf.copy_to_vec_interleaved(&mut interleaved);
-        pcm.clear();
-        if planes == 1 {
-            pcm.reserve(interleaved.len() * 4);
-            for &s in &interleaved {
-                let b = s.to_le_bytes();
-                pcm.extend_from_slice(&b);
-                pcm.extend_from_slice(&b);
-            }
-        } else {
-            pcm.reserve(interleaved.len() * 2);
-            for &s in &interleaved {
-                pcm.extend_from_slice(&s.to_le_bytes());
-            }
-        }
-        emitter.push(&pcm);
     }
 }
 
-fn decode_symphonia_resampled(
-    format: &mut dyn symphonia::core::formats::FormatReader,
+fn append_planes<S: Sample, T: FromSample<S>, F>(
+    buf: &AudioBuffer<S>,
+    out: &mut Vec<F>,
+    frame: impl Fn(T, T) -> F,
+) {
+    let Some(left) = buf.plane(0) else { return };
+    let right = buf.plane(1).unwrap_or(left);
+    out.extend(
+        left.iter()
+            .zip(right)
+            .map(|(&l, &r)| frame(l.into_sample(), r.into_sample())),
+    );
+}
+
+fn s16le_frame(l: i16, r: i16) -> [u8; FRAME] {
+    let ([l0, l1], [r0, r1]) = (l.to_le_bytes(), r.to_le_bytes());
+    [l0, l1, r0, r1]
+}
+
+/// Whether packets of this codec hold plain s16le samples, ready to use undecoded.
+fn is_s16le(params: &AudioCodecParameters) -> bool {
+    let width = params.bits_per_sample.unwrap_or(16);
+    // Narrower samples in 16-bit words (e.g. 12-bit WAV) still need the decoder to scale them.
+    params.codec == CODEC_ID_PCM_S16LE && params.bits_per_coded_sample.unwrap_or(width) == width
+}
+
+/// Hand every packet of `track_id` to `sink`, until the end of the file or cancellation.
+fn decode_packets(
+    format: &mut dyn FormatReader,
     track_id: u32,
-    decoder: &mut dyn symphonia::core::codecs::audio::AudioDecoder,
-    src_rate: u32,
+    decoder: &mut dyn AudioDecoder,
     cancel: &AtomicBool,
-    emitter: &mut Emitter,
+    mut sink: impl FnMut(Samples) -> Result<()>,
 ) -> Result<()> {
-    let mut resampler =
-        Fft::<f32>::new(src_rate as usize, RATE as usize, 1024, 2, FixedSync::Input)
-            .context("cannot initialize resampler")?;
-    let chunk_in = resampler.input_frames_next();
-    let max_out = resampler.output_frames_max();
-    let mut trim_delay = resampler.output_delay();
-
-    let mut planar_scratch: Vec<Vec<f32>> = Vec::new();
-    let mut in_buf: [Vec<f32>; 2] = [
-        Vec::with_capacity(chunk_in * 2),
-        Vec::with_capacity(chunk_in * 2),
-    ];
-    let mut out_buf: [Vec<f32>; 2] = [vec![0.0f32; max_out], vec![0.0f32; max_out]];
-    let mut pcm: Vec<u8> = Vec::with_capacity(max_out * FRAME);
-    let mut total_in: u64 = 0;
-    let mut emitted_out: u64 = 0;
-
-    let emit_resampled = |out_buf: &[Vec<f32>; 2],
-                          produced: usize,
-                          trim_delay: &mut usize,
-                          emitted_out: &mut u64,
-                          cap_total: Option<u64>,
-                          pcm: &mut Vec<u8>,
-                          emitter: &mut Emitter| {
-        let skip = (*trim_delay).min(produced);
-        *trim_delay -= skip;
-        let mut keep = produced - skip;
-        if let Some(cap) = cap_total {
-            let room = cap.saturating_sub(*emitted_out) as usize;
-            keep = keep.min(room);
-        }
-        if keep == 0 {
-            return;
-        }
-        pcm.clear();
-        let left = &out_buf[0][skip..skip + keep];
-        let right = &out_buf[1][skip..skip + keep];
-        for (&l, &r) in left.iter().zip(right.iter()) {
-            let li = (l.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            let ri = (r.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            pcm.extend_from_slice(&li.to_le_bytes());
-            pcm.extend_from_slice(&ri.to_le_bytes());
-        }
-        *emitted_out += keep as u64;
-        emitter.push(pcm);
-    };
-
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return Ok(());
-        }
+    let params = decoder.codec_params();
+    let raw = is_s16le(params);
+    let mono = params.channels.as_ref().is_some_and(|c| c.count() == 1);
+    while !cancel.load(Ordering::Acquire) {
         let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
@@ -542,84 +503,128 @@ fn decode_symphonia_resampled(
         if packet.track_id != track_id {
             continue;
         }
+        if raw {
+            sink(Samples::S16le {
+                data: &packet.data,
+                mono,
+            })?;
+            continue;
+        }
         let buf = match decoder.decode(&packet) {
             Ok(buf) => buf,
             Err(SymphError::DecodeError(_)) => continue,
             Err(e) => return Err(e.into()),
         };
-        let planes = buf.num_planes();
-        if planes == 0 || buf.is_empty() {
-            continue;
-        }
-        if planes > 2 {
+        if buf.num_planes() > 2 && !buf.is_empty() {
             bail!("multi-channel audio handled by ffmpeg");
         }
-        buf.copy_to_vecs_planar(&mut planar_scratch);
-        let frames = planar_scratch[0].len();
-        total_in += frames as u64;
-        if planes == 1 {
-            in_buf[0].extend_from_slice(&planar_scratch[0]);
-            in_buf[1].extend_from_slice(&planar_scratch[0]);
-        } else {
-            in_buf[0].extend_from_slice(&planar_scratch[0]);
-            in_buf[1].extend_from_slice(&planar_scratch[1]);
-        }
-
-        while in_buf[0].len() >= chunk_in {
-            let in_adapter = SequentialSliceOfVecs::new(&in_buf[..], 2, chunk_in)
-                .map_err(|e| anyhow::anyhow!("resampler input: {e:?}"))?;
-            let mut out_adapter = SequentialSliceOfVecs::new_mut(&mut out_buf[..], 2, max_out)
-                .map_err(|e| anyhow::anyhow!("resampler output: {e:?}"))?;
-            let (used, produced) = resampler
-                .process_into_buffer(&in_adapter, &mut out_adapter, None)
-                .context("resample failed")?;
-            in_buf[0].drain(..used);
-            in_buf[1].drain(..used);
-            emit_resampled(
-                &out_buf,
-                produced,
-                &mut trim_delay,
-                &mut emitted_out,
-                None,
-                &mut pcm,
-                emitter,
-            );
-        }
-    }
-
-    if total_in == 0 || cancel.load(Ordering::Acquire) {
-        return Ok(());
-    }
-
-    // Flush any leftover input samples and the resampler's internal delay.
-    let expected_out =
-        (((total_in as u128 * RATE as u128) + (src_rate as u128 / 2)) / src_rate as u128) as u64;
-    while emitted_out < expected_out && !cancel.load(Ordering::Acquire) {
-        if in_buf[0].len() < chunk_in {
-            let pad = chunk_in - in_buf[0].len();
-            in_buf[0].resize(in_buf[0].len() + pad, 0.0);
-            in_buf[1].resize(in_buf[1].len() + pad, 0.0);
-        }
-        let in_adapter = SequentialSliceOfVecs::new(&in_buf[..], 2, chunk_in)
-            .map_err(|e| anyhow::anyhow!("resampler flush input: {e:?}"))?;
-        let mut out_adapter = SequentialSliceOfVecs::new_mut(&mut out_buf[..], 2, max_out)
-            .map_err(|e| anyhow::anyhow!("resampler flush output: {e:?}"))?;
-        let (used, produced) = resampler
-            .process_into_buffer(&in_adapter, &mut out_adapter, None)
-            .context("resample flush failed")?;
-        in_buf[0].drain(..used);
-        in_buf[1].drain(..used);
-        emit_resampled(
-            &out_buf,
-            produced,
-            &mut trim_delay,
-            &mut emitted_out,
-            Some(expected_out),
-            &mut pcm,
-            emitter,
-        );
+        sink(Samples::Planar(buf))?;
     }
     Ok(())
+}
+
+fn decode_symphonia_direct(
+    format: &mut dyn FormatReader,
+    track_id: u32,
+    decoder: &mut dyn AudioDecoder,
+    cancel: &AtomicBool,
+    emitter: &mut Emitter,
+) -> Result<()> {
+    let mut pcm: Vec<[u8; FRAME]> = Vec::new();
+    decode_packets(format, track_id, decoder, cancel, |samples| {
+        if let Samples::S16le { data, mono: false } = samples {
+            emitter.push(data); // Already the format `Track` stores.
+        } else {
+            pcm.clear();
+            samples.append_to(&mut pcm, s16le_frame);
+            emitter.push(pcm.as_flattened());
+        }
+        Ok(())
+    })
+}
+
+fn decode_symphonia_resampled(
+    format: &mut dyn FormatReader,
+    track_id: u32,
+    decoder: &mut dyn AudioDecoder,
+    src_rate: u32,
+    cancel: &AtomicBool,
+    emitter: &mut Emitter,
+) -> Result<()> {
+    let mut resampler =
+        Fft::<f32>::new(src_rate as usize, RATE as usize, 1024, 2, FixedSync::Input)
+            .context("cannot initialize resampler")?;
+    let chunk_in = resampler.input_frames_next();
+    let max_out = resampler.output_frames_max();
+    let mut trim_delay = resampler.output_delay();
+
+    // Input frames waiting for a whole chunk, and room for what a chunk produces.
+    let mut pending: Vec<[f32; 2]> = Vec::new();
+    let mut resampled = vec![[0.0f32; 2]; max_out];
+    let mut pcm: Vec<[u8; FRAME]> = Vec::new();
+    let mut total_in = 0u64;
+    let mut total_out = 0u64;
+
+    // Convert every whole chunk of `pending` and append the result to `pcm`.
+    let mut convert = |pending: &mut Vec<[f32; 2]>, pcm: &mut Vec<[u8; FRAME]>| -> Result<()> {
+        let chunks = pending.chunks_exact(chunk_in);
+        let used = pending.len() - chunks.remainder().len();
+        for chunk in chunks {
+            let input = InterleavedSlice::new(chunk.as_flattened(), 2, chunk_in)
+                .map_err(|e| anyhow::anyhow!("resampler input: {e:?}"))?;
+            let mut output = InterleavedSlice::new_mut(resampled.as_flattened_mut(), 2, max_out)
+                .map_err(|e| anyhow::anyhow!("resampler output: {e:?}"))?;
+            let (_, produced) = resampler
+                .process_into_buffer(&input, &mut output, None)
+                .context("resample failed")?;
+            let skip = trim_delay.min(produced);
+            trim_delay -= skip;
+            pcm.extend(
+                resampled[skip..produced]
+                    .iter()
+                    .map(|&[l, r]| s16le_frame(to_i16(l), to_i16(r))),
+            );
+        }
+        pending.drain(..used);
+        Ok(())
+    };
+
+    decode_packets(format, track_id, decoder, cancel, |samples| {
+        let waiting = pending.len();
+        samples.append_to(&mut pending, |l, r| [l, r]);
+        total_in += (pending.len() - waiting) as u64;
+        pcm.clear();
+        convert(&mut pending, &mut pcm)?;
+        total_out += pcm.len() as u64;
+        emitter.push(pcm.as_flattened());
+        Ok(())
+    })?;
+
+    // Flush the leftover input and the resampler's internal delay with silence,
+    // stopping at the exact length of the source.
+    let expected_out = frames_at_48k(total_in, src_rate);
+    while total_out < expected_out && !cancel.load(Ordering::Acquire) {
+        pending.resize(chunk_in, [0.0; 2]);
+        pcm.clear();
+        convert(&mut pending, &mut pcm)?;
+        pcm.truncate((expected_out - total_out) as usize);
+        total_out += pcm.len() as u64;
+        emitter.push(pcm.as_flattened());
+    }
+    Ok(())
+}
+
+/// Length of `frames` at `src_rate` once converted to 48 kHz, to the nearest frame.
+fn frames_at_48k(frames: u64, src_rate: u32) -> u64 {
+    let src_rate = src_rate as u128;
+    ((frames as u128 * RATE as u128 + src_rate / 2) / src_rate) as u64
+}
+
+/// Round a ±1.0 sample to 16 bits. Adding 1.5 * 2^23 leaves the nearest integer in the
+/// low mantissa bits, so loops over this vectorise on any CPU (`f32::round` is a
+/// function call on baseline x86-64). NaN becomes silence.
+fn to_i16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * 32767.0 + 12_582_912.0).to_bits() as i16
 }
 
 /// Fallback streaming decode via `ffmpeg`, handling any container/codec Symphonia does not.
@@ -829,13 +834,14 @@ impl StreamingEnvelope {
 }
 
 /// Sum of squared `i16` samples across stereo `s16le` frames using integer math
-/// (no floating-point reductions inside the inner loop).
+/// (no floating-point reductions inside the inner loop). One frame's squares fit
+/// a `u32` even at full scale; only the running sum needs 64 bits.
 fn sum_sq_frames(frames: &[[u8; FRAME]]) -> u64 {
     let mut sum = 0u64;
     for f in frames {
-        let l = i16::from_le_bytes([f[0], f[1]]) as i64;
-        let r = i16::from_le_bytes([f[2], f[3]]) as i64;
-        sum += (l * l) as u64 + (r * r) as u64;
+        let l = i16::from_le_bytes([f[0], f[1]]) as i32;
+        let r = i16::from_le_bytes([f[2], f[3]]) as i32;
+        sum += ((l * l) as u32 + (r * r) as u32) as u64;
     }
     sum
 }
@@ -1052,5 +1058,115 @@ mod tests {
             out,
             data[start as usize * FRAME..(start as usize + len) * FRAME]
         );
+    }
+
+    /// `format` is 1 for integer PCM, 3 for float.
+    fn wav_header(format: u16, bits: u16, ch: u16, rate: u32, data_len: u32) -> Vec<u8> {
+        let align = ch * bits / 8;
+        let mut head = Vec::with_capacity(44);
+        head.extend_from_slice(b"RIFF");
+        head.extend_from_slice(&(36 + data_len).to_le_bytes());
+        head.extend_from_slice(b"WAVEfmt ");
+        head.extend_from_slice(&16u32.to_le_bytes());
+        head.extend_from_slice(&format.to_le_bytes());
+        head.extend_from_slice(&ch.to_le_bytes());
+        head.extend_from_slice(&rate.to_le_bytes());
+        head.extend_from_slice(&(rate * align as u32).to_le_bytes());
+        head.extend_from_slice(&align.to_le_bytes());
+        head.extend_from_slice(&bits.to_le_bytes());
+        head.extend_from_slice(b"data");
+        head.extend_from_slice(&data_len.to_le_bytes());
+        head
+    }
+
+    /// Write a WAV of `data`, decode it in full and return the track's PCM.
+    fn decode_wav(name: &str, format: u16, bits: u16, ch: u16, rate: u32, data: &[u8]) -> Vec<u8> {
+        let mut file = wav_header(format, bits, ch, rate, data.len() as u32);
+        file.extend_from_slice(data);
+        let path = std::env::temp_dir().join(format!("sshound-{}-{name}.wav", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+
+        let mut job = start(&path);
+        let track = job.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !track.is_complete() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::remove_file(&path).unwrap();
+        let mut out = Vec::new();
+        track.copy_frames(0, track.frames() as usize, &mut out);
+        out
+    }
+
+    #[test]
+    fn every_48khz_sample_format_keeps_its_top_16_bits() {
+        // Extremes included, and enough frames for several packets.
+        let want: Vec<i16> = (0..10_000)
+            .map(|i: i32| (i * 7919 - 32768) as i16)
+            .chain([i16::MIN, i16::MAX])
+            .collect();
+        let bytes =
+            |f: &dyn Fn(i16) -> Vec<u8>| want.iter().flat_map(|&s| f(s)).collect::<Vec<_>>();
+        let s16 = bytes(&|s| s.to_le_bytes().to_vec());
+        let s24 = bytes(&|s| [&[0x7f][..], &s.to_le_bytes()].concat());
+        let s32 = bytes(&|s| [&[0xff, 0x7f][..], &s.to_le_bytes()].concat());
+        let f32 = bytes(&|s| (s as f32 / 32768.0).to_le_bytes().to_vec());
+        for (format, bits, data) in [(1, 16, &s16), (1, 24, &s24), (1, 32, &s32), (3, 32, &f32)] {
+            let name = format!("top16-{format}-{bits}");
+            assert_eq!(decode_wav(&name, format, bits, 2, RATE, data), s16);
+        }
+        // 8-bit samples are unsigned, and mono plays on both sides.
+        let u8 = bytes(&|s| vec![(s >> 8) as u8 ^ 0x80]);
+        let both = bytes(&|s| (s & !0xff).to_le_bytes().repeat(2));
+        assert_eq!(decode_wav("top16-u8", 1, 8, 1, RATE, &u8), both);
+    }
+
+    #[test]
+    fn to_i16_rounds_to_nearest_and_clips() {
+        for i in -400_000..=400_000 {
+            let s = i as f32 / 390_000.0;
+            let exact = s.clamp(-1.0, 1.0) as f64 * 32767.0;
+            // f32 leaves the product within 1/1024 of exact.
+            assert!((to_i16(s) as f64 - exact).abs() <= 0.501, "{s}");
+        }
+        assert_eq!(to_i16(f32::INFINITY), 32767);
+        assert_eq!(to_i16(f32::NEG_INFINITY), -32767);
+        assert_eq!(to_i16(f32::NAN), 0);
+    }
+
+    #[test]
+    fn sum_of_squares_survives_full_scale() {
+        let loudest = [i16::MIN.to_le_bytes(), i16::MIN.to_le_bytes()].concat();
+        let frames = loudest.repeat(100_000);
+        assert_eq!(sum_sq_frames(frames.as_chunks().0), 100_000u64 << 31);
+        assert_eq!(sum_sq_frames(&[s16le_frame(3, -4)]), 25);
+    }
+
+    #[test]
+    fn cancelling_stops_a_decode_part_way() {
+        // An hour takes far longer to decode than the first quarter second.
+        for rate in [RATE, 44_100] {
+            let path =
+                std::env::temp_dir().join(format!("sshound-{}-stop{rate}.wav", std::process::id()));
+            let data_len = rate * 3600 * FRAME as u32;
+            std::fs::write(&path, wav_header(1, 16, 2, rate, data_len)).unwrap();
+            // The samples are a hole in the file: silence that takes no disk space.
+            let file = File::options().write(true).open(&path).unwrap();
+            file.set_len(44 + data_len as u64).unwrap();
+
+            let mut job = start(&path);
+            let track = job.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            track.cancel();
+            // The worker drops its handle on the track once it has stopped.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Arc::strong_count(&track) > 1 {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!track.is_complete());
+            assert_eq!(track.frames(), RATE as u64 * 3600);
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 }
