@@ -370,6 +370,7 @@ fn run_remote(shared: &Shared, targets: &[String], initial: Option<TcpStream>, l
         };
 
         conn += 1;
+        let since = Instant::now();
         let greeted = name.is_some();
         {
             let mut s = shared.lock();
@@ -387,6 +388,8 @@ fn run_remote(shared: &Shared, targets: &[String], initial: Option<TcpStream>, l
                     if greeted || await_greeting(shared, &reader, conn) {
                         read_reports(shared, reader, conn);
                     }
+                    // `send` may be stuck writing to a peer that is gone.
+                    let _ = stream.shutdown(Shutdown::Both);
                 });
                 let scout = (!greeted && targets.len() > 1)
                     .then(|| scope.spawn(|| scout(shared, &targets[1..], &me, &stream, conn)));
@@ -409,6 +412,12 @@ fn run_remote(shared: &Shared, targets: &[String], initial: Option<TcpStream>, l
         // Nothing to say about the volume until a listener does.
         s.volume = None;
         s.seq += 1;
+        let seen = s.seq;
+        drop(s);
+        // Do not hammer a listener that greets us only to drop us again.
+        if eager && since.elapsed() < Duration::from_secs(1) {
+            shared.wait(seen, Duration::from_millis(250));
+        }
     }
 }
 
@@ -487,7 +496,7 @@ fn connect_one(
 ///
 /// With `eager`, a connection that opens while it is the only one being tried
 /// wins without waiting for its greeting. Once targets race, only a greeting
-/// decides, so that audio never goes to two listeners.
+/// decides, so that audio is not sent to several listeners at once.
 fn connect(targets: &[String], me: &str, eager: bool) -> Result<Found, Option<String>> {
     if targets.len() <= 1 {
         let Some(target) = targets.first() else {
@@ -557,24 +566,43 @@ fn scout(
     stream: &TcpStream,
     conn: u64,
 ) -> Option<Found> {
-    let silent = |s: &mut State| s.conn == conn && !s.quit && !matches!(s.link, Link::Connected(_));
-    let (mut s, _) = shared
+    let greeted = |s: &State| matches!(s.link, Link::Connected(_));
+    let (s, waited) = shared
         .wake
-        .wait_timeout_while(shared.lock(), TARGET_STAGGER, silent)
+        .wait_timeout_while(shared.lock(), TARGET_STAGGER, |s| {
+            s.conn == conn && !s.quit && !greeted(s)
+        })
         .unwrap_or_else(|e| e.into_inner());
-    if !silent(&mut s) {
+    drop(s);
+    if !waited.timed_out() {
         return None;
     }
-    drop(s);
-    let found = connect(others, me, false).ok()?;
-    let mut s = shared.lock();
-    if !silent(&mut s) {
-        return None;
-    }
-    s.conn = 0;
-    s.seq += 1;
-    shared.wake.notify_all();
-    drop(s);
+
+    // On a thread of its own, so that an unresponsive target does not hold us
+    // up once the first one has greeted us.
+    let (tx, rx) = mpsc::channel();
+    let (others, me) = (others.to_vec(), me.to_string());
+    thread::spawn(move || tx.send(connect(&others, &me, false)));
+    let found = loop {
+        let result = rx.recv_timeout(Duration::from_millis(20));
+        let mut s = shared.lock();
+        if s.quit || greeted(&s) {
+            return None;
+        }
+        match result {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Ok(found)) => {
+                // Still worth having if the first connection has died meanwhile.
+                if s.conn == conn {
+                    s.conn = 0;
+                    s.seq += 1;
+                    shared.wake.notify_all();
+                }
+                break found;
+            }
+            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    };
     // `send` may be stuck writing to it.
     let _ = stream.shutdown(Shutdown::Both);
     Some(found)
@@ -650,6 +678,8 @@ fn lost(shared: &Shared, conn: u64) {
     let mut s = shared.lock();
     if s.conn == conn {
         s.conn = 0;
+        s.seq += 1;
+        shared.wake.notify_all();
     }
 }
 
@@ -1059,6 +1089,49 @@ mod tests {
             player.status().pos == 480
         });
         assert_eq!(player.status().volume, Some(70));
+    }
+
+    /// A peer that accepts one connection, stays silent for `wait`, then
+    /// greets it as `name` if given, holds it for `hold` and closes it.
+    fn slow_peer(name: Option<&'static str>, wait: u64, hold: u64) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            let (mut peer, _) = l.accept().unwrap();
+            proto::read_hello(&mut peer).unwrap();
+            thread::sleep(Duration::from_millis(wait));
+            if let Some(name) = name {
+                let _ = proto::write_hello(&mut peer, name);
+            }
+            thread::sleep(Duration::from_millis(hold));
+        });
+        addr
+    }
+
+    #[test]
+    fn uses_the_second_target_when_the_first_dies_while_it_is_being_tried() {
+        // The second greets only this one connection, so a player that drops
+        // it to start over never gets through.
+        let first = slow_peer(None, 150, 0);
+        let second = slow_peer(Some("second"), 200, 5000);
+        let player = Player::new(vec![first, second]);
+        wait_for("the second target", Duration::from_secs(5), || {
+            player.status().link == Link::Connected("second".into())
+        });
+    }
+
+    #[test]
+    fn a_silent_second_target_does_not_hide_the_loss_of_the_first() {
+        let first = slow_peer(Some("first"), 150, 200);
+        let second = slow_peer(None, 5000, 0);
+        let player = Player::new(vec![first, second]);
+        wait_for("the first target", Duration::from_secs(5), || {
+            player.status().link == Link::Connected("first".into())
+        });
+        // Well before the second one's handshake times out.
+        wait_for("its loss", Duration::from_millis(1500), || {
+            !matches!(player.status().link, Link::Connected(_))
+        });
     }
 
     #[test]
