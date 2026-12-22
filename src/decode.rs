@@ -1,8 +1,9 @@
 //! Turning a file into something to play and something to draw.
 //!
 //! Decodes common formats (WAV, FLAC, MP3, OGG/Vorbis, AAC/MP4, ALAC, AIFF)
-//! in-process with Symphonia and a high-quality FFT resampler, and
-//! falls back to streaming `ffmpeg` for anything else.
+//! in-process with Symphonia and a high-quality FFT resampler, Ogg Opus with a
+//! decoder of its own (see `opusfile`), and falls back to streaming `ffmpeg`
+//! for anything else.
 //!
 //! Audio is stored in fixed-size 1-second blocks inside `Track` and made
 //! available progressively: playback starts as soon as the first quarter-second
@@ -25,7 +26,7 @@ use rustfft::{Fft, FftPlanner};
 use symphonia::core::audio::conv::{ConvertibleSample, FromSample, IntoSample};
 use symphonia::core::audio::sample::Sample;
 use symphonia::core::audio::{Audio, AudioBuffer, GenericAudioBufferRef};
-use symphonia::core::codecs::audio::well_known::CODEC_ID_PCM_S16LE;
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_OPUS, CODEC_ID_PCM_S16LE};
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphError;
 use symphonia::core::formats::probe::Hint;
@@ -33,6 +34,7 @@ use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
+use crate::opusfile;
 use crate::proto::{FRAME, RATE};
 
 /// Frames per PCM storage block (1 second at 48 kHz = 192 KB).
@@ -361,6 +363,15 @@ fn try_symphonia(
     else {
         return Err(Some(tx));
     };
+    if audio_params.codec == CODEC_ID_OPUS {
+        let Some(stream) = opusfile::Stream::open(&*format) else {
+            return Err(Some(tx));
+        };
+        let track = Track::new(stream.frames, cancel.clone());
+        let mut emitter = Emitter::new(track, tx);
+        let result = opusfile::decode(&mut *format, stream, cancel, |pcm| emitter.push(pcm));
+        return conclude(result, emitter, cancel);
+    }
     let Some(src_rate) = audio_params.sample_rate.filter(|&r| r > 0) else {
         return Err(Some(tx));
     };
@@ -392,7 +403,16 @@ fn try_symphonia(
             &mut emitter,
         )
     };
+    conclude(result, emitter, cancel)
+}
 
+/// Settle what became of an in-process decode, handing `tx` back if there is
+/// still a chance for `ffmpeg` (see `try_symphonia`).
+fn conclude(
+    result: Result<()>,
+    emitter: Emitter,
+    cancel: &AtomicBool,
+) -> Result<(), Option<mpsc::Sender<Result<Arc<Track>>>>> {
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }

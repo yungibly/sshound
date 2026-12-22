@@ -1,5 +1,6 @@
 mod decode;
 mod listen;
+mod opusfile;
 mod output;
 mod player;
 mod proto;
