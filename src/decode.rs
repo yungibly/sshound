@@ -1,8 +1,9 @@
 //! Turning a file into something to play and something to draw.
 //!
 //! Decodes common formats (WAV, FLAC, MP3, OGG/Vorbis, AAC/MP4, ALAC, AIFF)
-//! in-process with Symphonia and a high-quality FFT resampler, and
-//! falls back to streaming `ffmpeg` for anything else.
+//! in-process with Symphonia and a high-quality FFT resampler, Ogg Opus with a
+//! decoder of its own (see `opusfile`), and falls back to streaming `ffmpeg`
+//! for anything else.
 //!
 //! Audio is stored in fixed-size 1-second blocks inside `Track` and made
 //! available progressively: playback starts as soon as the first quarter-second
@@ -25,7 +26,7 @@ use rustfft::{Fft, FftPlanner};
 use symphonia::core::audio::conv::{ConvertibleSample, FromSample, IntoSample};
 use symphonia::core::audio::sample::Sample;
 use symphonia::core::audio::{Audio, AudioBuffer, GenericAudioBufferRef};
-use symphonia::core::codecs::audio::well_known::CODEC_ID_PCM_S16LE;
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_OPUS, CODEC_ID_PCM_S16LE};
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphError;
 use symphonia::core::formats::probe::Hint;
@@ -33,7 +34,9 @@ use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
+use crate::opusfile;
 use crate::proto::{FRAME, RATE};
+use crate::source::to_s16;
 
 /// Frames per PCM storage block (1 second at 48 kHz = 192 KB).
 /// Storing fixed-size blocks avoids `Vec` doubling spikes on long files.
@@ -330,6 +333,7 @@ fn try_symphonia(
     let Ok(file) = File::open(path) else {
         return Err(Some(tx));
     };
+    let same_file = file.try_clone();
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -361,6 +365,18 @@ fn try_symphonia(
     else {
         return Err(Some(tx));
     };
+    if audio_params.codec == CODEC_ID_OPUS {
+        if same_file.is_ok_and(|file| opusfile::strung_together(&file, format.tracks())) {
+            return Err(Some(tx));
+        }
+        let Some(stream) = opusfile::Stream::open(&*format) else {
+            return Err(Some(tx));
+        };
+        let track = Track::new(stream.frames, cancel.clone());
+        let mut emitter = Emitter::new(track, tx);
+        let result = opusfile::decode(&mut *format, stream, cancel, |pcm| emitter.push(pcm));
+        return conclude(result, emitter, cancel);
+    }
     let Some(src_rate) = audio_params.sample_rate.filter(|&r| r > 0) else {
         return Err(Some(tx));
     };
@@ -392,7 +408,16 @@ fn try_symphonia(
             &mut emitter,
         )
     };
+    conclude(result, emitter, cancel)
+}
 
+/// Settle what became of an in-process decode, handing `tx` back if there is
+/// still a chance for `ffmpeg` (see `try_symphonia`).
+fn conclude(
+    result: Result<()>,
+    emitter: Emitter,
+    cancel: &AtomicBool,
+) -> Result<(), Option<mpsc::Sender<Result<Arc<Track>>>>> {
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -700,7 +725,7 @@ impl Resampler {
             pcm.extend(
                 self.output[keep]
                     .iter()
-                    .map(|out| s16le_frame(to_i16(out.re), to_i16(out.im))),
+                    .map(|out| s16le_frame(to_s16(out.re), to_s16(out.im))),
             );
             start += self.hop;
         }
@@ -712,13 +737,6 @@ impl Resampler {
 fn frames_at_48k(frames: u64, src_rate: u32) -> u64 {
     let src_rate = src_rate as u128;
     ((frames as u128 * RATE as u128 + src_rate / 2) / src_rate) as u64
-}
-
-/// Round a ±1.0 sample to 16 bits. Adding 1.5 * 2^23 leaves the nearest integer in the
-/// low mantissa bits, so loops over this vectorise on any CPU (`f32::round` is a
-/// function call on baseline x86-64). NaN becomes silence.
-fn to_i16(sample: f32) -> i16 {
-    (sample.clamp(-1.0, 1.0) * 32767.0 + 12_582_912.0).to_bits() as i16
 }
 
 /// Fallback streaming decode via `ffmpeg`, handling any container/codec Symphonia does not.
@@ -1217,19 +1235,6 @@ mod tests {
     }
 
     #[test]
-    fn to_i16_rounds_to_nearest_and_clips() {
-        for i in -400_000..=400_000 {
-            let s = i as f32 / 390_000.0;
-            let exact = s.clamp(-1.0, 1.0) as f64 * 32767.0;
-            // f32 leaves the product within 1/1024 of exact.
-            assert!((to_i16(s) as f64 - exact).abs() <= 0.501, "{s}");
-        }
-        assert_eq!(to_i16(f32::INFINITY), 32767);
-        assert_eq!(to_i16(f32::NEG_INFINITY), -32767);
-        assert_eq!(to_i16(f32::NAN), 0);
-    }
-
-    #[test]
     fn sum_of_squares_survives_full_scale() {
         let loudest = [i16::MIN.to_le_bytes(), i16::MIN.to_le_bytes()].concat();
         let frames = loudest.repeat(100_000);
@@ -1302,7 +1307,7 @@ mod tests {
             let out = resample(rate, &input);
             assert_eq!(out.len(), RATE as usize);
             // Away from the ends, where the tone starts and stops abruptly.
-            let want = tone(hz, RATE, out.len()).map(|s| s * 0.9 * 32767.0);
+            let want = tone(hz, RATE, out.len()).map(|s| s * 0.9 * 32768.0);
             for (i, (got, want)) in out.iter().zip(want).enumerate().skip(12_000).take(24_000) {
                 let err = (got[0] as f64 - want).abs();
                 assert!(err < 0.6, "{rate} Hz, frame {i}: {err}");
