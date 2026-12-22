@@ -1,25 +1,27 @@
 //! Turning a file into something to play and something to draw.
 //!
 //! Decodes common formats (WAV, FLAC, MP3, OGG/Vorbis, AAC/MP4, ALAC, AIFF)
-//! in-process with Symphonia and a high-quality FFT resampler (Rubato), and
+//! in-process with Symphonia and a high-quality FFT resampler, and
 //! falls back to streaming `ffmpeg` for anything else.
 //!
 //! Audio is stored in fixed-size 1-second blocks inside `Track` and made
 //! available progressively: playback starts as soon as the first quarter-second
 //! is decoded, while the rest of the file and its waveform fill in behind it.
 
+use std::f64::consts::{PI, TAU};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
+use std::ops::Range;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 
-use anyhow::{Context, Result, bail};
-use audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Resampler};
+use anyhow::{Result, bail};
+use rustfft::num_complex::Complex;
+use rustfft::{Fft, FftPlanner};
 use symphonia::core::audio::conv::{ConvertibleSample, FromSample, IntoSample};
 use symphonia::core::audio::sample::Sample;
 use symphonia::core::audio::{Audio, AudioBuffer, GenericAudioBufferRef};
@@ -317,7 +319,7 @@ fn decode_worker(path: &Path, cancel: Arc<AtomicBool>, tx: mpsc::Sender<Result<A
     decode_ffmpeg(path, cancel, tx);
 }
 
-/// Attempt in-process decoding with Symphonia (+ Rubato when resampling).
+/// Attempt in-process decoding with Symphonia (plus `Resampler` if not at 48 kHz).
 /// Returns `Ok(())` on success (or cancellation after starting), `Err(Some(tx))`
 /// to hand `tx` over to the `ffmpeg` fallback, or `Err(None)` if already emitted.
 fn try_symphonia(
@@ -551,67 +553,159 @@ fn decode_symphonia_resampled(
     cancel: &AtomicBool,
     emitter: &mut Emitter,
 ) -> Result<()> {
-    let mut resampler =
-        Fft::<f32>::new(src_rate as usize, RATE as usize, 1024, 2, FixedSync::Input)
-            .context("cannot initialize resampler")?;
-    let chunk_in = resampler.input_frames_next();
-    let max_out = resampler.output_frames_max();
-    let mut trim_delay = resampler.output_delay();
-
-    // Input frames waiting for a whole chunk, and room for what a chunk produces.
-    let mut pending: Vec<[f32; 2]> = Vec::new();
-    let mut resampled = vec![[0.0f32; 2]; max_out];
+    let mut resampler = Resampler::new(src_rate)?;
     let mut pcm: Vec<[u8; FRAME]> = Vec::new();
     let mut total_in = 0u64;
     let mut total_out = 0u64;
 
-    // Convert every whole chunk of `pending` and append the result to `pcm`.
-    let mut convert = |pending: &mut Vec<[f32; 2]>, pcm: &mut Vec<[u8; FRAME]>| -> Result<()> {
-        let chunks = pending.chunks_exact(chunk_in);
-        let used = pending.len() - chunks.remainder().len();
-        for chunk in chunks {
-            let input = InterleavedSlice::new(chunk.as_flattened(), 2, chunk_in)
-                .map_err(|e| anyhow::anyhow!("resampler input: {e:?}"))?;
-            let mut output = InterleavedSlice::new_mut(resampled.as_flattened_mut(), 2, max_out)
-                .map_err(|e| anyhow::anyhow!("resampler output: {e:?}"))?;
-            let (_, produced) = resampler
-                .process_into_buffer(&input, &mut output, None)
-                .context("resample failed")?;
-            let skip = trim_delay.min(produced);
-            trim_delay -= skip;
-            pcm.extend(
-                resampled[skip..produced]
-                    .iter()
-                    .map(|&[l, r]| s16le_frame(to_i16(l), to_i16(r))),
-            );
-        }
-        pending.drain(..used);
-        Ok(())
-    };
-
     decode_packets(format, track_id, decoder, cancel, |samples| {
-        let waiting = pending.len();
-        samples.append_to(&mut pending, |l, r| [l, r]);
-        total_in += (pending.len() - waiting) as u64;
+        let waiting = resampler.pending.len();
+        samples.append_to(&mut resampler.pending, Complex::new);
+        total_in += (resampler.pending.len() - waiting) as u64;
         pcm.clear();
-        convert(&mut pending, &mut pcm)?;
+        resampler.run(&mut pcm);
         total_out += pcm.len() as u64;
         emitter.push(pcm.as_flattened());
         Ok(())
     })?;
 
-    // Flush the leftover input and the resampler's internal delay with silence,
-    // stopping at the exact length of the source.
+    // Flush the leftover input with silence, stopping at the exact length of the source.
     let expected_out = frames_at_48k(total_in, src_rate);
     while total_out < expected_out && !cancel.load(Ordering::Acquire) {
-        pending.resize(chunk_in, [0.0; 2]);
+        let window = resampler.spectrum.len();
+        resampler.pending.resize(window, Complex::ZERO);
         pcm.clear();
-        convert(&mut pending, &mut pcm)?;
+        resampler.run(&mut pcm);
         pcm.truncate((expected_out - total_out) as usize);
         total_out += pcm.len() as u64;
         emitter.push(pcm.as_flattened());
     }
     Ok(())
+}
+
+/// Streaming conversion to 48 kHz by overlap-save: transform a window of input, keep
+/// what lies below the lower of the two Nyquist frequencies, transform back at the
+/// output length, and keep the part of the result clear of the window's edges.
+///
+/// Left and right are the real and imaginary parts of one complex signal. The filter
+/// is symmetric in time, so its spectrum is real and scales both without mixing them.
+struct Resampler {
+    forward: Arc<dyn Fft<f32>>,
+    inverse: Arc<dyn Fft<f32>>,
+    /// Low-pass gain for each bin of `spectrum`, with the transforms' scaling folded in.
+    gain: Vec<f32>,
+    spectrum: Vec<Complex<f32>>,
+    output: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
+    /// Input not consumed yet. A window is read once it is all here.
+    pending: Vec<Complex<f32>>,
+    /// Input frames between the starts of consecutive windows.
+    hop: usize,
+    /// The part of `output` to keep.
+    keep: Range<usize>,
+    /// Output frames still to drop because they precede the start of the file.
+    lead: usize,
+}
+
+impl Resampler {
+    fn new(src_rate: u32) -> Result<Resampler> {
+        // `unit_in` input frames last exactly as long as `unit_out` output frames, so
+        // windows and hops are whole units and output stays aligned for any length.
+        let (mut gcd, mut rest) = (src_rate, RATE);
+        while rest != 0 {
+            (gcd, rest) = (rest, gcd % rest);
+        }
+        let (unit_in, unit_out) = ((src_rate / gcd) as usize, (RATE / gcd) as usize);
+        let low = unit_in.min(unit_out);
+        // At the lower rate: a filter of 256 taps or a little more, in windows four times
+        // as long. 44.1 kHz gets 294 taps, and windows of 1176 in and 1280 out.
+        let window = 1024usize.div_ceil(low).next_power_of_two().max(2);
+        let margin = 256usize.div_ceil(low);
+        if unit_in.max(unit_out) > (1 << 20) / window {
+            bail!("no practical block size for {src_rate} Hz"); // ffmpeg can have it.
+        }
+        let (len_in, len_out) = (unit_in * window, unit_out * window);
+
+        // Windowed sinc centred on zero, wrapping around. The cutoff puts the end of the
+        // transition band at Nyquist for a squared Blackman-Harris window.
+        let taps = margin * unit_in;
+        let n = (margin * low) as f64;
+        let cutoff = low as f64
+            / unit_in as f64
+            / (1.0 + 13.745 / n + 121.74 / n.powi(2) + 5964.2 / n.powi(3));
+        let mut kernel = vec![Complex::ZERO; len_in];
+        for i in 0..taps.div_ceil(2) {
+            let phase = TAU * i as f64 / taps as f64;
+            let taper = 0.35875
+                + 0.48829 * phase.cos()
+                + 0.14128 * (2.0 * phase).cos()
+                + 0.01168 * (3.0 * phase).cos();
+            let x = PI * cutoff * i as f64;
+            let sinc = if i == 0 { 1.0 } else { x.sin() / x };
+            let tap = Complex::from((taper * taper * sinc) as f32);
+            kernel[i] = tap;
+            kernel[(len_in - i) % len_in] = tap;
+        }
+
+        let mut planner = FftPlanner::new();
+        let forward = planner.plan_fft_forward(len_in);
+        let inverse = planner.plan_fft_inverse(len_out);
+        forward.process(&mut kernel);
+        let unity = kernel[0].re * len_in as f32;
+        let scratch = forward
+            .get_immutable_scratch_len()
+            .max(inverse.get_inplace_scratch_len());
+        // The first window starts early enough for the file to begin inside `keep`.
+        let early = margin.div_ceil(2);
+        let edge = margin * unit_out / 2;
+        Ok(Resampler {
+            forward,
+            inverse,
+            gain: kernel.iter().map(|bin| bin.re / unity).collect(),
+            spectrum: kernel,
+            output: vec![Complex::ZERO; len_out],
+            scratch: vec![Complex::ZERO; scratch],
+            pending: vec![Complex::ZERO; early * unit_in],
+            hop: (window - margin) * unit_in,
+            keep: edge..edge + (window - margin) * unit_out,
+            lead: early * unit_out - edge,
+        })
+    }
+
+    /// Convert every window `pending` holds in full, appending the result to `pcm`.
+    fn run(&mut self, pcm: &mut Vec<[u8; FRAME]>) {
+        let (len_in, len_out) = (self.spectrum.len(), self.output.len());
+        // Bins on each side of zero; negative frequencies sit at the top end.
+        let bins = len_in.min(len_out) / 2;
+        let mut start = 0;
+        while let Some(input) = self.pending.get(start..start + len_in) {
+            self.forward.process_immutable_with_scratch(
+                input,
+                &mut self.spectrum,
+                &mut self.scratch,
+            );
+            self.output[bins..=len_out - bins].fill(Complex::ZERO);
+            for (to, from) in [
+                (0..bins, 0..bins),
+                (len_out - bins + 1..len_out, len_in - bins + 1..len_in),
+            ] {
+                let input = self.spectrum[from.clone()].iter().zip(&self.gain[from]);
+                for (out, (&bin, &gain)) in self.output[to].iter_mut().zip(input) {
+                    *out = bin * gain;
+                }
+            }
+            self.inverse
+                .process_with_scratch(&mut self.output, &mut self.scratch);
+            let keep = self.keep.start + std::mem::take(&mut self.lead)..self.keep.end;
+            pcm.extend(
+                self.output[keep]
+                    .iter()
+                    .map(|out| s16le_frame(to_i16(out.re), to_i16(out.im))),
+            );
+            start += self.hop;
+        }
+        self.pending.drain(..start);
+    }
 }
 
 /// Length of `frames` at `src_rate` once converted to 48 kHz, to the nearest frame.
@@ -1167,6 +1261,100 @@ mod tests {
             assert!(!track.is_complete());
             assert_eq!(track.frames(), RATE as u64 * 3600);
             std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// Run `input` through a `Resampler` in packets, as the decoder does, to its exact length.
+    fn resample(rate: u32, input: &[Complex<f32>]) -> Vec<[i16; 2]> {
+        let mut resampler = Resampler::new(rate).unwrap();
+        let mut pcm = Vec::new();
+        for packet in input.chunks(1152) {
+            resampler.pending.extend_from_slice(packet);
+            resampler.run(&mut pcm);
+        }
+        let len = frames_at_48k(input.len() as u64, rate) as usize;
+        while pcm.len() < len {
+            let window = resampler.spectrum.len();
+            resampler.pending.resize(window, Complex::ZERO);
+            resampler.run(&mut pcm);
+        }
+        pcm[..len]
+            .iter()
+            .map(|&[l0, l1, r0, r1]| [i16::from_le_bytes([l0, l1]), i16::from_le_bytes([r0, r1])])
+            .collect()
+    }
+
+    fn tone(hz: f64, rate: u32, frames: usize) -> impl Iterator<Item = f64> {
+        (0..frames).map(move |i| (TAU * hz * i as f64 / rate as f64).sin())
+    }
+
+    #[test]
+    fn resampling_keeps_level_timing_and_channel_separation() {
+        // Common rates, and ones sharing almost no factors with 48 kHz.
+        for rate in [
+            8000, 11_025, 11_127, 22_050, 32_000, 37_800, 44_056, 44_100, 47_999, 88_200, 96_000,
+            176_400, 192_000, 384_000,
+        ] {
+            let hz = rate.min(RATE) as f64 * 0.4;
+            let input: Vec<_> = tone(hz, rate, rate as usize)
+                .map(|s| Complex::new(s as f32 * 0.9, 0.0))
+                .collect();
+            let out = resample(rate, &input);
+            assert_eq!(out.len(), RATE as usize);
+            // Away from the ends, where the tone starts and stops abruptly.
+            let want = tone(hz, RATE, out.len()).map(|s| s * 0.9 * 32767.0);
+            for (i, (got, want)) in out.iter().zip(want).enumerate().skip(12_000).take(24_000) {
+                let err = (got[0] as f64 - want).abs();
+                assert!(err < 0.6, "{rate} Hz, frame {i}: {err}");
+            }
+            assert!(
+                out.iter().all(|f| f[1] == 0),
+                "{rate} Hz leaks into silence"
+            );
+        }
+    }
+
+    #[test]
+    fn downsampling_removes_what_48khz_cannot_carry() {
+        for (rate, hz) in [(96_000, 25_000.0), (96_000, 40_000.0), (192_000, 70_000.0)] {
+            let input: Vec<_> = tone(hz, rate, rate as usize)
+                .map(|s| Complex::new(s as f32, -s as f32))
+                .collect();
+            let out = resample(rate, &input);
+            let inner = &out[2000..out.len() - 2000];
+            assert!(inner.iter().all(|&f| f == [0, 0]), "{hz} Hz at {rate} Hz");
+        }
+    }
+
+    #[test]
+    fn resampled_length_is_exact_for_tiny_files() {
+        for rate in [44_100, 96_000, 11_127] {
+            for frames in [1, 2, 146, 147, 148, 881, 882, 883, 1175, 1176, 1177] {
+                let data = 8000i16.to_le_bytes().repeat(frames * 2);
+                let out = decode_wav(&format!("tiny-{rate}-{frames}"), 1, 16, 2, rate, &data);
+                let want = frames_at_48k(frames as u64, rate) as usize;
+                assert_eq!(out.len(), want * FRAME, "{frames} frames at {rate}");
+            }
+        }
+    }
+
+    #[test]
+    fn bad_float_samples_only_silence_their_surroundings() {
+        for bad in [f32::NAN, f32::INFINITY, -f32::INFINITY] {
+            let mut input = vec![Complex::new(0.25, -0.25); 44_100];
+            input[22_050].re = bad;
+            let out = resample(44_100, &input);
+            // Two overlapping windows of 1280 frames at most.
+            for f in out[1000..22_000].iter().chain(&out[26_000..47_000]) {
+                assert_eq!(*f, [8192, -8192]);
+            }
+        }
+    }
+
+    #[test]
+    fn absurd_sample_rates_are_left_to_ffmpeg() {
+        for rate in [1, 1_000_003, u32::MAX] {
+            assert!(Resampler::new(rate).is_err(), "{rate}");
         }
     }
 }
