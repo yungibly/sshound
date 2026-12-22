@@ -21,8 +21,11 @@ use crate::decode::Track;
 use crate::listen::LocalSink;
 use crate::proto::{self, Cmd, FRAME, OPUS_FRAME, OPUS_LOOKAHEAD, RATE, Report};
 
-/// How much audio to keep queued at the listener.
-const WINDOW: u64 = RATE as u64 / 2;
+/// How much audio to queue at the listener.
+const WINDOW: u64 = RATE as u64 * 58 / 100;
+/// How much of that to let it play before sending more. Encoding and sending
+/// several packets at a time takes less work and fewer wakeups at both ends.
+const TOP_UP: u64 = RATE as u64 / 10;
 /// Frames per audio message (20 ms).
 const CHUNK: u64 = RATE as u64 / 50;
 
@@ -102,6 +105,11 @@ impl State {
         self.track.as_ref().is_some_and(|t| {
             t.is_complete() && self.base + self.sent >= t.frames() && self.played >= self.sent
         })
+    }
+
+    /// Whether the listener has room for enough audio to be worth sending.
+    fn top_up_due(&self) -> bool {
+        self.sent == 0 || self.sent.saturating_sub(self.consumed) + TOP_UP <= WINDOW
     }
 
     /// Restart the stream from `at`: everything in flight belongs to a dead epoch.
@@ -264,7 +272,7 @@ fn run_local(shared: &Shared, mut sink: LocalSink) {
                 }
                 return;
             }
-            if epoch == Some(r.epoch) && (s.consumed != r.consumed || s.played != r.played) {
+            if r.epoch == s.epoch && (s.consumed != r.consumed || s.played != r.played) {
                 s.consumed = r.consumed;
                 s.played = r.played;
                 s.seq += 1;
@@ -653,7 +661,10 @@ fn read_reports(shared: &Shared, stream: TcpStream, conn: u64) {
             Err(_) => s.conn = 0,
         }
         s.seq += 1;
-        shared.wake.notify_all();
+        // Most reports only move the playhead; leave `send` asleep for those.
+        if s.conn != conn || s.top_up_due() {
+            shared.wake.notify_all();
+        }
         if s.conn != conn {
             return;
         }
@@ -730,7 +741,8 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64, lossless: bool) {
             // Reserve the frame range under the lock, then copy/encode outside it.
             // Audio is queued even while paused so resuming is instant.
             let mut waiting_decode = false;
-            let audio_batch = s.track.clone().and_then(|track| {
+            let due = s.top_up_due();
+            let audio_batch = s.track.clone().filter(|_| due).and_then(|track| {
                 let decoded = track.decoded_frames();
                 let complete = track.is_complete();
                 if lossless {
@@ -1091,6 +1103,52 @@ mod tests {
         assert_eq!(player.status().volume, Some(70));
     }
 
+    #[test]
+    fn tops_the_queue_up_several_packets_at_a_time() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let player = Player::new(vec![l.local_addr().unwrap().to_string()]);
+        let (mut peer, _) = l.accept().unwrap();
+        proto::read_hello(&mut peer).unwrap();
+        proto::write_hello(&mut peer, "slow").unwrap();
+        player.load(tone(5.0));
+        // Frames sent until nothing more comes for a while.
+        let sent = |stream: &mut TcpStream| {
+            let mut frames = 0;
+            stream
+                .set_read_timeout(Some(Duration::from_millis(400)))
+                .unwrap();
+            loop {
+                match Cmd::read(stream) {
+                    Ok(Cmd::Flush(_)) => frames = 0,
+                    Ok(Cmd::Opus { keep, .. }) => frames += keep as u64,
+                    Ok(_) => {}
+                    Err(_) => return frames,
+                }
+            }
+        };
+        let queued = sent(&mut peer);
+        assert!(queued <= WINDOW && queued + OPUS_FRAME as u64 > WINDOW);
+
+        let epoch = player.shared.lock().epoch;
+        let consume = |stream: &mut TcpStream, consumed: u64| {
+            let report = Report {
+                epoch,
+                consumed,
+                played: consumed,
+                volume: 100,
+            };
+            io::Write::write_all(stream, &report.to_bytes()).unwrap();
+        };
+        let slack = WINDOW - queued;
+        consume(&mut peer, TOP_UP - slack - 1);
+        assert_eq!(sent(&mut peer), 0, "not worth it yet");
+        consume(&mut peer, TOP_UP - slack);
+        assert_eq!(
+            sent(&mut peer),
+            TOP_UP / OPUS_FRAME as u64 * OPUS_FRAME as u64
+        );
+    }
+
     /// A peer that accepts one connection, stays silent for `wait`, then
     /// greets it as `name` if given, holds it for `hold` and closes it.
     fn slow_peer(name: Option<&'static str>, wait: u64, hold: u64) -> String {
@@ -1240,6 +1298,25 @@ mod tests {
         assert_eq!(player2.status().volume, Some(55));
         drop(player2);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_short_sound_after_another_plays_in_full_locally() {
+        let dir = std::env::temp_dir().join(format!("sshound-short-{}", std::process::id()));
+        let sink = listen::LocalSink::open_null_saving(dir.join("volume")).unwrap();
+        let player = Player::local(sink);
+        for _ in 0..3 {
+            let start = Instant::now();
+            player.load(tone(0.4));
+            wait_for("track end", Duration::from_secs(5), || {
+                player.status().ended
+            });
+            // Not where the sound before it ended.
+            let heard = start.elapsed().as_secs_f64();
+            assert!(heard >= 0.35, "over after {heard:.3}s");
+        }
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

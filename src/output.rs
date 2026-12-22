@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::proto::RATE;
-use crate::source::Source;
+use crate::source::{Source, to_s16};
 
 pub type Shared = Arc<Source>;
 
@@ -93,7 +93,7 @@ impl Pump {
                 0
             };
             let mut samples = vec![0f32; frames * 2];
-            let mut bytes = Vec::with_capacity(frames * 4);
+            let mut bytes = vec![0u8; frames * 4];
             let mut due = Instant::now();
 
             loop {
@@ -116,11 +116,8 @@ impl Pump {
 
                 source.fill(&mut samples, 2, RATE, latency);
                 if let Some(pipe) = &mut pipe {
-                    bytes.clear();
-                    for s in &samples {
-                        bytes.extend_from_slice(
-                            &((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes(),
-                        );
+                    for (out, &s) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(&samples) {
+                        *out = to_s16(s).to_le_bytes();
                     }
                     if pipe.write_all(&bytes).is_err() {
                         failed2.store(true, Ordering::Relaxed);

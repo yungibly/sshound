@@ -9,10 +9,13 @@
 //! audio frames flow through a pre-allocated single-producer single-consumer
 //! atomic ring buffer, telemetry is published via a single-writer seqlock, and
 //! `fill` enters consumer state via `try_lock` (falling back to silence during
-//! the nanosecond window of a seek flush).
+//! the nanosecond window of a seek flush). The most it does for other threads is
+//! to unpark the one that reports the playhead, when it has something to say
+//! that should not wait for the next regular report.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Mutex, OnceLock};
+use std::thread::Thread;
 
 use crate::proto::{RATE, Report};
 
@@ -30,11 +33,13 @@ const RING_MASK: usize = RING_CAP - 1;
 const MARKS_CAP: usize = 4096;
 const MARKS_MASK: usize = MARKS_CAP - 1;
 
+/// Frames `fill` handles at a time, by way of a buffer on the stack.
+const BLOCK: usize = 256;
+
 #[derive(Clone, Copy, Default)]
 struct Mark {
     /// Device frames produced up to and including this fill.
     out_end: u64,
-    epoch: u32,
     consumed: u64,
 }
 
@@ -69,27 +74,19 @@ impl Marks {
         self.len += 1;
     }
 
-    fn prune(&mut self, heard: u64) {
-        // Keep only the newest mark that has already been heard, plus everything after it.
+    /// The frames that had been consumed by the newest fill that has been heard.
+    fn played(&mut self, heard: u64) -> u64 {
+        // Drop the marks it supersedes, so that each is looked at once.
         while self.len > 1 && self.buf[(self.head + 1) & MARKS_MASK].out_end <= heard {
             self.head = (self.head + 1) & MARKS_MASK;
             self.len -= 1;
         }
-    }
-
-    fn played(&self, heard: u64, epoch: u32) -> u64 {
-        let mut latest = None;
-        for i in 0..self.len {
-            let m = self.buf[(self.head + i) & MARKS_MASK];
-            if m.out_end <= heard {
-                latest = Some(m);
-            } else {
-                break;
-            }
+        let oldest = self.buf[self.head];
+        if self.len > 0 && oldest.out_end <= heard {
+            oldest.consumed
+        } else {
+            0
         }
-        latest
-            .filter(|m| m.epoch == epoch)
-            .map_or(0, |m| m.consumed)
     }
 }
 
@@ -98,6 +95,7 @@ impl Marks {
 struct Consumer {
     epoch: u32,
     consumed: u64,
+    played: u64,
     gain: f32,
     // Resampler state, used only when the device does not run at 48 kHz.
     hist: [[f32; 2]; 4],
@@ -112,6 +110,7 @@ impl Consumer {
         Consumer {
             epoch: 0,
             consumed: 0,
+            played: 0,
             gain: 0.0,
             hist: [[0.0; 2]; 4],
             phase: 0.0,
@@ -144,6 +143,9 @@ pub struct Source {
 
     // Guarded so `flush` can atomically reset consumer state while `fill` stays non-blocking.
     consumer: Mutex<Consumer>,
+
+    /// The thread to unpark when a report should go out at once.
+    keeper: OnceLock<Thread>,
 }
 
 #[inline]
@@ -154,6 +156,75 @@ fn pack_frame(frame: [i16; 2]) -> u32 {
 #[inline]
 fn unpack_frame(packed: u32) -> [i16; 2] {
     [packed as u16 as i16, (packed >> 16) as u16 as i16]
+}
+
+/// The frames that were in the ring when `fill` began.
+struct Queue<'a> {
+    ring: &'a [AtomicU32],
+    next: usize,
+    end: usize,
+}
+
+impl Queue<'_> {
+    /// Move frames to the front of `out`, still scaled as `i16`. Returns how many.
+    #[inline]
+    fn read(&mut self, out: &mut [[f32; 2]]) -> usize {
+        let n = out.len().min(self.end.wrapping_sub(self.next));
+        for (i, frame) in out[..n].iter_mut().enumerate() {
+            let slot = &self.ring[self.next.wrapping_add(i) & RING_MASK];
+            let [l, r] = unpack_frame(slot.load(Ordering::Relaxed));
+            // One at a time: `map` compiles to a detour through integer registers.
+            frame[0] = l as f32;
+            frame[1] = r as f32;
+        }
+        self.next = self.next.wrapping_add(n);
+        n
+    }
+
+    /// Fill `out` with frames `rate` to the second, by cubic interpolation.
+    ///
+    /// `hist` is the last four frames read, and `pos` how far the next output
+    /// frame lies past the second of them, in units of `1 / rate`: stepping by
+    /// `RATE` of those is exact, however long it goes on.
+    #[inline]
+    fn resample(
+        &mut self,
+        hist: &mut [[f32; 2]; 4],
+        pos: &mut u32,
+        rate: u32,
+        out: &mut [[f32; 2]],
+    ) {
+        let unit = 1.0 / rate as f32;
+        // Local copies can live in registers.
+        let (mut h, mut p) = (*hist, *pos);
+        for frame in out {
+            while p >= rate {
+                p -= rate;
+                // Silence once there is nothing left.
+                let mut next = [[0.0; 2]];
+                self.read(&mut next);
+                h = [h[1], h[2], h[3], next[0]];
+            }
+            let t = p as f32 * unit;
+            p += RATE;
+            for ch in 0..2 {
+                let (y0, y1, y2, y3) = (h[0][ch], h[1][ch], h[2][ch], h[3][ch]);
+                let c1 = 0.5 * (y2 - y0);
+                let c3 = 0.5 * (y3 - y0) - 1.5 * (y2 - y1);
+                let c2 = y2 - y1 - c1 - c3;
+                frame[ch] = ((c3 * t + c2) * t + c1) * t + y1;
+            }
+        }
+        (*hist, *pos) = (h, p);
+    }
+}
+
+/// The nearest `i16` to a sample between -1 and 1; anything beyond saturates.
+#[inline]
+pub fn to_s16(sample: f32) -> i16 {
+    let scaled = sample * 32768.0;
+    // What `round()` does, which is a library call per sample on plain x86-64.
+    (scaled + 0.5f32.copysign(scaled)) as i16
 }
 
 impl Source {
@@ -175,7 +246,14 @@ impl Source {
             snap_consumed: AtomicU64::new(0),
             snap_played: AtomicU64::new(0),
             consumer: Mutex::new(Consumer::new()),
+            keeper: OnceLock::new(),
         }
+    }
+
+    /// Have `keeper` unparked as soon as the first frame since a flush has been
+    /// heard, and as soon as the last one queued has.
+    pub fn set_keeper(&self, keeper: Thread) {
+        let _ = self.keeper.set(keeper);
     }
 
     /// Append s16le stereo PCM frames. Returns the number of frames accepted.
@@ -222,6 +300,7 @@ impl Source {
         self.read_idx.store(w, Ordering::Release);
         c.epoch = epoch;
         c.consumed = 0;
+        c.played = 0;
         c.gain = 0.0;
         c.hist = [[0.0; 2]; 4];
         c.phase = 0.0;
@@ -301,104 +380,91 @@ impl Source {
         let paused = self.paused.load(Ordering::Acquire);
         let volume = f32::from_bits(self.volume_bits.load(Ordering::Relaxed));
         let target = if paused { 0.0 } else { volume };
-        let step = RATE as f64 / rate as f64;
         let ramp = 1.0 / (FADE_SECS * rate as f32);
 
-        let total_frames = out.len() / channels;
-        let mut r = self.read_idx.load(Ordering::Relaxed);
-        let w = self.write_idx.load(Ordering::Acquire);
+        let start = self.read_idx.load(Ordering::Relaxed);
+        let mut queue = Queue {
+            ring: &self.ring,
+            next: start,
+            end: self.write_idx.load(Ordering::Acquire),
+        };
+        let mut pos = (c.phase * rate as f64).round() as u32;
 
-        // Fast path: paused and already faded to zero.
-        if paused && c.gain == 0.0 {
-            out[..total_frames * channels].fill(0.0);
-        } else if rate == RATE && channels == 2 && !paused && c.gain == target {
-            // Steady-state 48 kHz stereo fast path (no gain ramp, no resampling).
-            let avail = w.wrapping_sub(r).min(total_frames);
-            let scale = c.gain / 32768.0;
-            for i in 0..avail {
-                let [l, rr] = unpack_frame(self.ring[r & RING_MASK].load(Ordering::Relaxed));
-                r = r.wrapping_add(1);
-                out[i * 2] = l as f32 * scale;
-                out[i * 2 + 1] = rr as f32 * scale;
+        let total_frames = out.len() / channels;
+        let mut rest = &mut out[..total_frames * channels];
+        let mut block = [[0f32; 2]; BLOCK];
+        while !rest.is_empty() {
+            if paused && c.gain == 0.0 {
+                rest.fill(0.0);
+                break;
             }
-            c.consumed += avail as u64;
-            if avail < total_frames {
-                // Underrun: play silence and fade back in when audio returns.
-                out[avail * 2..total_frames * 2].fill(0.0);
-                c.gain = 0.0;
-            }
-        } else {
-            for frame in out.chunks_exact_mut(channels) {
-                if paused && c.gain == 0.0 {
-                    frame.fill(0.0);
-                    continue;
-                }
+            // The gain changes with every frame of a fade, so those go one by one.
+            let mut frames = BLOCK.min(rest.len() / channels);
+            if c.gain != target {
+                frames = 1;
                 c.gain = if c.gain < target {
                     (c.gain + ramp).min(target)
                 } else {
                     (c.gain - ramp).max(target)
                 };
-                let [l, rr] = if rate == RATE {
-                    if r != w {
-                        let sample = unpack_frame(self.ring[r & RING_MASK].load(Ordering::Relaxed));
-                        r = r.wrapping_add(1);
-                        c.consumed += 1;
-                        [sample[0] as f32 / 32768.0, sample[1] as f32 / 32768.0]
-                    } else {
-                        // Underrun: play silence and fade back in when audio returns.
-                        c.gain = 0.0;
-                        [0.0; 2]
-                    }
-                } else {
-                    while c.phase >= 1.0 {
-                        let next = if r != w {
-                            let sample =
-                                unpack_frame(self.ring[r & RING_MASK].load(Ordering::Relaxed));
-                            r = r.wrapping_add(1);
-                            c.consumed += 1;
-                            [sample[0] as f32 / 32768.0, sample[1] as f32 / 32768.0]
-                        } else {
-                            [0.0; 2]
-                        };
-                        c.hist = [c.hist[1], c.hist[2], c.hist[3], next];
-                        c.phase -= 1.0;
-                    }
-                    let t = c.phase as f32;
-                    c.phase += step;
-                    let h = &c.hist;
-                    std::array::from_fn(|ch| {
-                        let (y0, y1, y2, y3) = (h[0][ch], h[1][ch], h[2][ch], h[3][ch]);
-                        let c1 = 0.5 * (y2 - y0);
-                        let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-                        let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-                        ((c3 * t + c2) * t + c1) * t + y1
-                    })
-                };
-                let (l, rr) = (l * c.gain, rr * c.gain);
-                if channels == 1 {
-                    frame[0] = (l + rr) * 0.5;
-                } else {
-                    frame[0] = l;
-                    frame[1] = rr;
-                    frame[2..].fill(0.0);
+            }
+            if rate == RATE {
+                frames = queue.read(&mut block[..frames]);
+                if frames == 0 {
+                    // Underrun: play silence and fade back in when audio returns.
+                    rest.fill(0.0);
+                    c.gain = 0.0;
+                    break;
+                }
+            } else {
+                queue.resample(&mut c.hist, &mut pos, rate, &mut block[..frames]);
+            }
+
+            let (now, later) = rest.split_at_mut(frames * channels);
+            rest = later;
+            let scale = c.gain / 32768.0;
+            if channels == 2 {
+                for (out, frame) in now.as_chunks_mut::<2>().0.iter_mut().zip(&block) {
+                    out[0] = frame[0] * scale;
+                    out[1] = frame[1] * scale;
+                }
+            } else if channels == 1 {
+                for (out, [l, r]) in now.iter_mut().zip(&block) {
+                    *out = (l + r) * 0.5 * scale;
+                }
+            } else {
+                for (out, [l, r]) in now.chunks_exact_mut(channels).zip(&block) {
+                    out.fill(0.0);
+                    out[0] = l * scale;
+                    out[1] = r * scale;
                 }
             }
         }
 
-        self.read_idx.store(r, Ordering::Release);
+        c.phase = pos as f64 / rate as f64;
+        c.consumed += queue.next.wrapping_sub(start) as u64;
+        self.read_idx.store(queue.next, Ordering::Release);
         self.gain_nonzero.store(c.gain > 0.0, Ordering::Release);
 
         c.out_total += total_frames as u64;
         let mark = Mark {
             out_end: c.out_total,
-            epoch: c.epoch,
             consumed: c.consumed,
         };
         c.marks.push(mark);
         let heard = c.out_total.saturating_sub(latency);
-        c.marks.prune(heard);
-        let played = c.marks.played(heard, c.epoch);
-        self.publish_snapshot(c.epoch, c.consumed, played);
+        let before = c.played;
+        // Held, not taken back, if the latency grows (another output device).
+        c.played = before.max(c.marks.played(heard));
+        self.publish_snapshot(c.epoch, c.consumed, c.played);
+
+        let started = before == 0 && c.played > 0;
+        let drained = queue.next == queue.end && c.played == c.consumed && c.played > before;
+        if (started || drained)
+            && let Some(keeper) = self.keeper.get()
+        {
+            keeper.unpark();
+        }
     }
 }
 
@@ -522,6 +588,54 @@ mod tests {
     }
 
     #[test]
+    fn played_holds_still_when_the_latency_grows() {
+        let s = playing();
+        s.push(&pcm(48_000, 1000));
+        let mut out = vec![0f32; 2 * 480];
+        for _ in 0..4 {
+            s.fill(&mut out, 2, RATE, 480);
+        }
+        assert_eq!(s.report().played, 1440);
+        // The sound moves to a slower device: what was heard stays heard.
+        for _ in 0..5 {
+            s.fill(&mut out, 2, RATE, 2880);
+            assert_eq!(s.report().played, 1440);
+        }
+        s.fill(&mut out, 2, RATE, 2880);
+        assert_eq!(s.report().played, 1920);
+    }
+
+    #[test]
+    fn keeper_is_unparked_at_the_first_and_the_last_frame_heard() {
+        let unparked = || {
+            let start = std::time::Instant::now();
+            std::thread::park_timeout(std::time::Duration::from_millis(200));
+            start.elapsed() < std::time::Duration::from_millis(150)
+        };
+        let s = playing();
+        s.set_keeper(std::thread::current());
+        let mut out = vec![0f32; 2 * 480];
+        for epoch in 1..=2 {
+            s.flush(epoch);
+            s.push(&pcm(480 * 3, 1000));
+            s.fill(&mut out, 2, RATE, 480);
+            assert_eq!(s.report().played, 0);
+            assert!(!unparked(), "nothing heard yet");
+            s.fill(&mut out, 2, RATE, 480);
+            assert_eq!(s.report().played, 480);
+            assert!(unparked(), "the first frames are heard");
+            s.fill(&mut out, 2, RATE, 480);
+            assert_eq!(s.report().played, 960);
+            assert!(!unparked(), "in full flow");
+            s.fill(&mut out, 2, RATE, 480);
+            assert_eq!(s.report().played, 1440);
+            assert!(unparked(), "the last frames are heard");
+            s.fill(&mut out, 2, RATE, 480);
+            assert!(!unparked(), "nothing more to hear");
+        }
+    }
+
+    #[test]
     fn flush_starts_a_new_epoch_from_zero() {
         let s = playing();
         s.push(&pcm(2000, 1000));
@@ -587,6 +701,61 @@ mod tests {
             (crossings as f32 - expected).abs() <= 1.0,
             "{crossings} vs {expected}"
         );
+    }
+
+    #[test]
+    fn resampling_does_not_depend_on_how_the_device_slices_it() {
+        let whole = playing();
+        let sliced = playing();
+        let noise: Vec<u8> = (0..4 * 9600u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        whole.push(&noise);
+        sliced.push(&noise);
+        let mut expected = vec![0f32; 2 * 8000];
+        whole.fill(&mut expected, 2, 44_100, 0);
+        let mut got = vec![0f32; 2 * 8000];
+        let mut rest = &mut got[..];
+        for frames in [1, 2, 441, 256, 257, 1000, 3].into_iter().cycle() {
+            let (now, later) = rest.split_at_mut(rest.len().min(2 * frames));
+            sliced.fill(now, 2, 44_100, 0);
+            rest = later;
+            if rest.is_empty() {
+                break;
+            }
+        }
+        assert!(got == expected);
+        assert_eq!(sliced.report(), whole.report());
+    }
+
+    #[test]
+    fn resampling_never_drifts() {
+        let s = playing();
+        let second = pcm(48_000, 1000);
+        // The step between these rates, 160/147, has no exact binary form.
+        let mut out = vec![0f32; 2 * 441];
+        for seconds in 1..=60 {
+            s.push(&second);
+            for _ in 0..100 {
+                s.fill(&mut out, 2, 44_100, 0);
+            }
+            // The last output frame falls one step short of the second, so two
+            // input frames remain.
+            assert_eq!(s.report().consumed, seconds * 48_000 - 2);
+        }
+    }
+
+    #[test]
+    fn samples_round_to_the_nearest_s16_and_saturate() {
+        for v in i16::MIN..=i16::MAX {
+            assert_eq!(to_s16(v as f32 / 32768.0), v);
+        }
+        assert_eq!(to_s16(0.6 / 32768.0), 1);
+        assert_eq!(to_s16(-0.6 / 32768.0), -1);
+        assert_eq!(to_s16(0.4 / 32768.0), 0);
+        assert_eq!(to_s16(1.0), i16::MAX);
+        assert_eq!(to_s16(1.5), i16::MAX);
+        assert_eq!(to_s16(-1.5), i16::MIN);
     }
 
     #[test]

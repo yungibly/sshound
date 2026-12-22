@@ -5,15 +5,15 @@ use std::io::{self, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
 use crate::output::{Output, Shared};
-use crate::proto::{self, FRAME, OPUS_FRAME, Report, WireCmd};
-use crate::source::{MAX_QUEUE, Source};
+use crate::proto::{self, FRAME, OPUS_FRAME, RATE, Report, WireCmd};
+use crate::source::{MAX_QUEUE, Source, to_s16};
 
 const MAX_PLAYERS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,13 +43,16 @@ struct Server {
     volume_file: Option<PathBuf>,
 }
 
-struct Wake {
-    seq: u64,
+/// What `receive` leaves for the keeper, which it unparks after each change.
+#[derive(Default)]
+struct Inbox {
     done: bool,
     pending_volume: Option<(u8, Instant)>,
 }
 
-type WakeSignal = Arc<(Mutex<Wake>, Condvar)>;
+fn lock(inbox: &Mutex<Inbox>) -> MutexGuard<'_, Inbox> {
+    inbox.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Run the listener in the foreground until killed.
 pub fn run(opts: Opts) -> Result<()> {
@@ -176,7 +179,15 @@ impl LocalSink {
         }
 
         if wanted || self.output_running || !healthy {
-            let active = Duration::from_millis(25);
+            // As often as the listener reports, but twice that when the player
+            // is about to see playback start or a track end.
+            let steady =
+                self.source.report().played > 0 && self.source.queued() > RATE as usize / 10;
+            let active = if steady {
+                REPORT_INTERVAL
+            } else {
+                REPORT_INTERVAL / 2
+            };
             next_due = Some(next_due.map_or(active, |d| d.min(active)));
         }
         next_due
@@ -271,33 +282,22 @@ fn serve(mut stream: TcpStream, server: &Server) -> Result<()> {
         eprintln!("+ {peer}");
     }
 
-    let wake: WakeSignal = Arc::new((
-        Mutex::new(Wake {
-            seq: 0,
-            done: false,
-            pending_volume: None,
-        }),
-        Condvar::new(),
-    ));
+    let inbox = Arc::new(Mutex::new(Inbox::default()));
     let keeper = {
-        let (stream, source, wake, null, volume_file, log) = (
+        let (stream, source, inbox, null, volume_file, log) = (
             stream.try_clone()?,
             source.clone(),
-            wake.clone(),
+            inbox.clone(),
             server.null,
             server.volume_file.clone(),
             server.log,
         );
-        thread::spawn(move || keep(stream, source, output, null, volume_file, log, wake))
+        thread::spawn(move || keep(stream, source, output, null, volume_file, log, inbox))
     };
-    let result = receive(&mut stream, &source, &wake);
-    {
-        let (lock, cv) = &*wake;
-        let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
-        w.done = true;
-        w.seq += 1;
-        cv.notify_all();
-    }
+    source.set_keeper(keeper.thread().clone());
+    let result = receive(&mut stream, &source, &inbox, keeper.thread());
+    lock(&inbox).done = true;
+    keeper.thread().unpark();
     let _ = keeper.join();
     if server.log {
         eprintln!("- {peer}");
@@ -305,16 +305,13 @@ fn serve(mut stream: TcpStream, server: &Server) -> Result<()> {
     result
 }
 
-fn notify_wake(wake: &WakeSignal, update: impl FnOnce(&mut Wake)) {
-    let (lock, cv) = &**wake;
-    let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
-    update(&mut w);
-    w.seq += 1;
-    cv.notify_all();
-}
-
 /// Apply the player's commands until it goes away.
-fn receive(stream: &mut TcpStream, source: &Shared, wake: &WakeSignal) -> Result<()> {
+fn receive(
+    stream: &mut TcpStream,
+    source: &Shared,
+    inbox: &Mutex<Inbox>,
+    keeper: &Thread,
+) -> Result<()> {
     let mut reader = BufReader::with_capacity(16 * 1024, stream);
     let mut scratch = Vec::with_capacity(4096);
     let mut opus_dec = None;
@@ -360,14 +357,12 @@ fn receive(stream: &mut TcpStream, source: &Shared, wake: &WakeSignal) -> Result
                     .map_err(|e| anyhow::anyhow!("opus decode failed: {e:?}"))?;
                 let start = (skip as usize).min(decoded);
                 let end = (start + keep as usize).min(decoded);
-                let n = end - start;
-                for (i, frame) in opus_frames[..n].iter_mut().enumerate() {
-                    let base = (start + i) * 2;
-                    frame[0] = (opus_f32[base].clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                    frame[1] = (opus_f32[base + 1].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                let kept = &opus_f32.as_chunks::<2>().0[start..end];
+                for (out, &[l, r]) in opus_frames.iter_mut().zip(kept) {
+                    *out = [to_s16(l), to_s16(r)];
                 }
                 let waiting = Instant::now();
-                let mut slice = &opus_frames[..n];
+                let mut slice = &opus_frames[..kept.len()];
                 while !slice.is_empty() {
                     while source.queued() > MAX_QUEUE {
                         anyhow::ensure!(waiting.elapsed() < Duration::from_secs(60), "queue stuck");
@@ -385,15 +380,16 @@ fn receive(stream: &mut TcpStream, source: &Shared, wake: &WakeSignal) -> Result
             WireCmd::Flush(epoch) => {
                 source.flush(epoch);
                 opus_dec = None;
-                notify_wake(wake, |_| {});
+                keeper.unpark();
             }
             WireCmd::Pause(on) => {
                 source.set_paused(on);
-                notify_wake(wake, |_| {});
+                keeper.unpark();
             }
             WireCmd::Volume(v) => {
                 source.set_volume(v);
-                notify_wake(wake, |w| w.pending_volume = Some((v, Instant::now())));
+                lock(inbox).pending_volume = Some((v, Instant::now()));
+                keeper.unpark();
             }
             WireCmd::Ping => {}
         }
@@ -410,7 +406,7 @@ fn keep(
     null: bool,
     volume_file: Option<PathBuf>,
     log: bool,
-    wake: WakeSignal,
+    inbox: Arc<Mutex<Inbox>>,
 ) {
     let mut last = Report::default();
     let mut last_sent: Option<Instant> = None;
@@ -431,10 +427,9 @@ fn keep(
     };
 
     loop {
-        let (done, seen, pending_volume) = {
-            let (lock, _) = &*wake;
-            let w = lock.lock().unwrap_or_else(|e| e.into_inner());
-            (w.done, w.seq, w.pending_volume)
+        let (done, pending_volume) = {
+            let inbox = lock(&inbox);
+            (inbox.done, inbox.pending_volume)
         };
 
         // Persist volume after a brief quiet period so rapid key repeats don't
@@ -443,12 +438,9 @@ fn keep(
         if let Some((percent, at)) = pending_volume {
             let elapsed = at.elapsed();
             if done || elapsed >= VOLUME_SAVE_DEBOUNCE {
-                let (lock, _) = &*wake;
-                let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if w.pending_volume == Some((percent, at)) {
-                    w.pending_volume = None;
-                }
-                drop(w);
+                lock(&inbox)
+                    .pending_volume
+                    .take_if(|pending| *pending == (percent, at));
                 flush_volume(percent);
             } else {
                 volume_due = Some(VOLUME_SAVE_DEBOUNCE - elapsed);
@@ -485,6 +477,7 @@ fn keep(
         let urgent = last_sent.is_none()
             || report.epoch != last.epoch
             || report.volume != last.volume
+            || (report.played > 0 && last.played == 0)
             || (report != last && source.queued() == 0 && report.played == report.consumed);
         let due_report = report != last && since_sent.is_none_or(|d| d >= REPORT_INTERVAL);
         let due_heartbeat = since_sent.is_none_or(|d| d >= HEARTBEAT_INTERVAL);
@@ -498,8 +491,9 @@ fn keep(
         }
 
         // Compute the longest safe sleep: 50 ms while playing or draining,
-        // up to 500 ms (heartbeat) once paused and stopped, waking immediately
-        // if `receive` handles a command.
+        // up to 500 ms (heartbeat) once paused and stopped. `receive` unparks us
+        // when it handles a command, and `source` when the first frame of an
+        // epoch or the last one queued has been heard.
         let mut wait = match last_sent {
             Some(t) => HEARTBEAT_INTERVAL.saturating_sub(t.elapsed()),
             None => REPORT_INTERVAL,
@@ -511,20 +505,12 @@ fn keep(
             wait = wait.min(due);
         }
 
-        if !wait.is_zero() {
-            let (lock, cv) = &*wake;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = cv.wait_timeout_while(guard, wait, |w| w.seq == seen && !w.done);
-        }
+        thread::park_timeout(wait);
     }
     // Flush any volume change that was still inside the debounce window when
     // the connection broke.
-    let pending = {
-        let (lock, _) = &*wake;
-        let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
-        w.pending_volume.take().map(|(percent, _)| percent)
-    };
-    if let Some(percent) = pending {
+    let pending = lock(&inbox).pending_volume.take();
+    if let Some((percent, _)) = pending {
         flush_volume(percent);
     }
     // Unblocks `receive` if we are the one giving up.
@@ -569,6 +555,71 @@ fn save_volume(path: &Path, percent: u8) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::Cmd;
+
+    fn send(stream: &mut TcpStream, cmds: &[Cmd]) {
+        let mut out = Vec::new();
+        for cmd in cmds {
+            cmd.encode(&mut out);
+        }
+        stream.write_all(&out).unwrap();
+    }
+
+    /// Read reports until one satisfies `wanted`.
+    fn report_when(stream: &mut TcpStream, wanted: impl Fn(&Report) -> bool) -> Report {
+        let start = Instant::now();
+        loop {
+            let report = Report::read(stream).unwrap();
+            if wanted(&report) {
+                return report;
+            }
+            assert!(start.elapsed() < TIMEOUT, "still at {report:?}");
+        }
+    }
+
+    #[test]
+    fn plays_what_a_player_sends_before_it_has_been_greeted() {
+        let mut stream = TcpStream::connect(spawn_local(true).unwrap()).unwrap();
+        // All in one go, right behind the hello.
+        let mut out = Vec::new();
+        proto::write_hello(&mut out, "eager").unwrap();
+        for cmd in [
+            Cmd::Flush(7),
+            Cmd::Volume(30),
+            Cmd::Pause(false),
+            Cmd::Audio(vec![1; 4800 * FRAME]),
+        ] {
+            cmd.encode(&mut out);
+        }
+        stream.write_all(&out).unwrap();
+
+        assert_eq!(proto::read_hello(&mut stream).unwrap(), "this machine");
+        let heard = report_when(&mut stream, |r| r.played == 4800);
+        assert_eq!((heard.epoch, heard.consumed, heard.volume), (7, 4800, 30));
+    }
+
+    #[test]
+    fn reports_the_first_frames_heard_after_a_seek_at_once() {
+        let mut stream = TcpStream::connect(spawn_local(true).unwrap()).unwrap();
+        proto::write_hello(&mut stream, "seeker").unwrap();
+        proto::read_hello(&mut stream).unwrap();
+        send(&mut stream, &[Cmd::Pause(false)]);
+        let mut first: Vec<u64> = (1..=9)
+            .map(|epoch| {
+                // Fall out of step with the regular reports.
+                thread::sleep(Duration::from_millis(100 + epoch as u64 * 7));
+                send(
+                    &mut stream,
+                    &[Cmd::Flush(epoch), Cmd::Audio(vec![0; 24_000 * FRAME])],
+                );
+                report_when(&mut stream, |r| r.epoch == epoch && r.played > 0).played
+            })
+            .collect();
+        first.sort();
+        // One tick of the output, or two if we were slow to get to it: a
+        // regular report would find it anywhere in the first 50 ms.
+        assert!(first[4] <= 960, "first reported at {first:?} frames");
+    }
 
     #[test]
     fn volume_survives_in_a_file() {
