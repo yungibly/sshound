@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.4.1
+
+- On Linux, sound comes out where there was only silence: with PipeWire older
+  than 1.4 (as in Ubuntu 24.04 and Debian 12), whose `pw-cat` rejected how it was
+  called, and where `pw-cat` is installed but has no PipeWire to play through.
+  The next way to play is now tried when one does not work, down to `aplay`.
+
 ## v0.4.0
 
 - Playback starts sooner. The player no longer waits for a listener to answer
