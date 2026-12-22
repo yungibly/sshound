@@ -4,7 +4,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -51,6 +51,9 @@ enum Act {
     Forward,
     Next,
 }
+
+/// How long to wait for a decode at a time, between looks at the keyboard.
+const LOADING_POLL: Duration = Duration::from_millis(16);
 
 /// How often to redraw the waveform while a long track is still decoding.
 const WAVE_REFRESH: Duration = Duration::from_millis(100);
@@ -134,13 +137,12 @@ struct App {
 }
 
 /// `here` is this machine's name if `player` plays through its own speakers.
-/// `preflight` is an optional already-started decode of `files[0]` launched
-/// concurrently with listener discovery.
+/// `first` is the decode of `files[0]`, already under way.
 pub fn run(
     files: Vec<PathBuf>,
     player: Player,
     here: Option<String>,
-    preflight: Option<DecodeJob>,
+    first: DecodeJob,
 ) -> Result<()> {
     let mut terminal = ratatui::init();
     // ratatui's panic hook restores the screen; make sure the mouse goes back too.
@@ -159,7 +161,7 @@ pub fn run(
         player,
         here,
         volume_changed: None,
-        active_job: None,
+        active_job: Some(first),
         prefetch: None,
         load_id: 0,
         bars: Vec::new(),
@@ -171,7 +173,7 @@ pub fn run(
         scrubbing: false,
         quit: false,
     };
-    let result = app.run(&mut terminal, preflight);
+    let result = app.run(&mut terminal);
     app.cancel_background();
 
     let _ = execute!(io::stdout(), DisableMouseCapture);
@@ -188,19 +190,7 @@ impl App {
         }
     }
 
-    fn run(&mut self, terminal: &mut DefaultTerminal, preflight: Option<DecodeJob>) -> Result<()> {
-        if let Some(job) = preflight {
-            self.idx = 0;
-            self.view = View::Loading;
-            self.bars.clear();
-            self.bars_version = 0;
-            self.wave_rev = 0;
-            self.player.unload();
-            self.load_id += 1;
-            self.active_job = Some(job);
-        } else {
-            self.open(0);
-        }
+    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         let mut shown = None;
         let mut cached_seq = None;
         let mut cached_status = self.player.status();
@@ -219,8 +209,7 @@ impl App {
                 terminal.draw(|frame| self.draw(frame, &cached_status))?;
                 shown = Some(picture);
             }
-            let poll_for = self.poll_interval(&cached_status);
-            if event::poll(poll_for)? {
+            if event::poll(self.poll_interval(&cached_status))? {
                 loop {
                     match event::read()? {
                         Event::Key(key) => self.on_key(key),
@@ -237,11 +226,15 @@ impl App {
     }
 
     fn poll_interval(&self, status: &Status) -> Duration {
-        if matches!(self.view, View::Loading) || self.volume_lit() {
+        if self.active_job.is_some() {
+            Duration::ZERO // `tick` does the waiting
+        } else if self.volume_lit() {
             Duration::from_millis(16)
         } else if let View::Ready(track) = &self.view {
             let total = track.frames();
-            if status.playing && total > 0 && total < 10 * RATE as u64 {
+            // Look often when tenths are shown, and when the next file is due.
+            let ending = total.saturating_sub(status.pos) < RATE as u64 / 4;
+            if status.playing && total > 0 && (ending || total < 10 * RATE as u64) {
                 Duration::from_millis(16)
             } else if status.playing || !track.is_complete() {
                 Duration::from_millis(50)
@@ -311,8 +304,11 @@ impl App {
     }
 
     fn tick(&mut self) {
+        // Wait for the decode here rather than for input, so that playback
+        // starts the moment there is something to play. Usually that is soon
+        // enough for the waveform to be the first thing on screen.
         if let Some(job) = self.active_job.as_mut() {
-            match job.try_recv() {
+            match job.recv_timeout(LOADING_POLL) {
                 Ok(Ok(track)) => {
                     self.active_job = None;
                     self.player.load(track.clone());
@@ -326,13 +322,13 @@ impl App {
                         self.view = View::Failed(format!("{e:#}"));
                     }
                 }
-                Err(TryRecvError::Disconnected) => {
+                Err(RecvTimeoutError::Disconnected) => {
                     self.active_job = None;
                     if !self.step_to(self.direction) {
                         self.view = View::Failed("decode cancelled".into());
                     }
                 }
-                Err(TryRecvError::Empty) => {}
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
 

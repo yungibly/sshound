@@ -126,7 +126,7 @@ impl Player {
     /// When `lossless` is false (default), audio is Opus-compressed on the wire.
     pub fn with_initial(
         targets: Vec<String>,
-        initial: Option<(String, TcpStream)>,
+        initial: Option<TcpStream>,
         lossless: bool,
     ) -> Player {
         let first = targets.first().cloned().unwrap_or_default();
@@ -336,25 +336,21 @@ fn run_local(shared: &Shared, mut sink: LocalSink) {
     }
 }
 
-fn run_remote(
-    shared: &Shared,
-    targets: &[String],
-    mut initial: Option<(String, TcpStream)>,
-    lossless: bool,
-) {
+fn run_remote(shared: &Shared, targets: &[String], initial: Option<TcpStream>, lossless: bool) {
     let me = crate::hostname();
+    // A connection to use before looking for one.
+    let mut ready = initial.filter(|s| greet(s, &me).is_ok()).map(|s| (s, None));
     let mut conn = 0u64;
+    // Whether to take whatever accepts a connection for a listener and start
+    // sending without waiting for its greeting, which saves a round trip.
+    let mut eager = true;
     loop {
         if shared.lock().quit {
             return;
         }
-        let connected = if let Some((target, stream)) = initial.take() {
-            match handshake(stream, &me) {
-                Ok(found) => Ok(found),
-                Err(_) => connect(targets, &me).map_err(|h| h.or(Some(target))),
-            }
-        } else {
-            connect(targets, &me)
+        let connected = match ready.take() {
+            Some(found) => Ok(found),
+            None => connect(targets, &me, eager),
         };
         let (stream, name) = match connected {
             Ok(found) => found,
@@ -374,24 +370,40 @@ fn run_remote(
         };
 
         conn += 1;
+        let since = Instant::now();
+        let greeted = name.is_some();
         {
             let mut s = shared.lock();
             let at = s.pos();
             s.rebase(at);
             s.conn = conn;
-            s.link = Link::Connected(name);
+            if let Some(name) = name {
+                s.link = Link::Connected(name);
+            }
             s.seq += 1;
         }
         if let Ok(reader) = stream.try_clone() {
             thread::scope(|scope| {
-                scope.spawn(|| read_reports(shared, reader, conn));
+                scope.spawn(|| {
+                    if greeted || await_greeting(shared, &reader, conn) {
+                        read_reports(shared, reader, conn);
+                    }
+                    // `send` may be stuck writing to a peer that is gone.
+                    let _ = stream.shutdown(Shutdown::Both);
+                });
+                let scout = (!greeted && targets.len() > 1)
+                    .then(|| scope.spawn(|| scout(shared, &targets[1..], &me, &stream, conn)));
                 send(shared, &stream, conn, lossless);
                 // Also stops the reader.
                 let _ = stream.shutdown(Shutdown::Both);
+                ready = scout.and_then(|found| found.join().ok().flatten());
             });
         }
 
         let mut s = shared.lock();
+        // If that was no listener after all, look for one more carefully: only
+        // a full handshake tells which target to blame or to use instead.
+        eager = matches!(s.link, Link::Connected(_));
         // Hold the playhead where it got to until we are connected again.
         let at = s.pos();
         s.rebase(at);
@@ -400,24 +412,35 @@ fn run_remote(
         // Nothing to say about the volume until a listener does.
         s.volume = None;
         s.seq += 1;
+        let seen = s.seq;
+        drop(s);
+        // Do not hammer a listener that greets us only to drop us again.
+        if eager && since.elapsed() < Duration::from_secs(1) {
+            shared.wait(seen, Duration::from_millis(250));
+        }
     }
 }
+
+/// An open connection, and the listener's name if it has greeted us yet.
+type Found = (TcpStream, Option<String>);
 
 enum ConnectErr {
     HungUp,
     Other,
 }
 
-fn handshake(mut stream: TcpStream, me: &str) -> Result<(TcpStream, String), ConnectErr> {
-    let hello = (|| {
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(SILENCE_TIMEOUT))?;
-        stream.set_write_timeout(Some(SILENCE_TIMEOUT))?;
-        proto::write_hello(&mut stream, me)?;
-        proto::read_hello(&mut stream)
-    })();
+/// Set up a new connection and say hello on it.
+fn greet(mut stream: &TcpStream, me: &str) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(SILENCE_TIMEOUT))?;
+    stream.set_write_timeout(Some(SILENCE_TIMEOUT))?;
+    proto::write_hello(&mut stream, me)
+}
+
+fn handshake(mut stream: TcpStream, me: &str) -> Result<Found, ConnectErr> {
+    let hello = greet(&stream, me).and_then(|()| proto::read_hello(&mut stream));
     match hello {
-        Ok(name) => Ok((stream, name)),
+        Ok(name) => Ok((stream, Some(name))),
         Err(e)
             if matches!(
                 e.kind(),
@@ -433,7 +456,14 @@ fn handshake(mut stream: TcpStream, me: &str) -> Result<(TcpStream, String), Con
     }
 }
 
-fn connect_one(target: &str, me: &str, cancel: &AtomicBool) -> Result<(TcpStream, String), bool> {
+/// Connect to `target`. If `eager` still says so once the connection is open,
+/// return it without waiting for the other end to greet us.
+fn connect_one(
+    target: &str,
+    me: &str,
+    cancel: &AtomicBool,
+    eager: impl Fn() -> bool,
+) -> Result<Found, bool> {
     let mut hung_up = false;
     let Ok(addrs) = target.to_socket_addrs() else {
         return Err(false);
@@ -448,6 +478,9 @@ fn connect_one(target: &str, me: &str, cancel: &AtomicBool) -> Result<(TcpStream
         if cancel.load(Ordering::Acquire) {
             return Err(false);
         }
+        if eager() && greet(&stream, me).is_ok() {
+            return Ok((stream, None));
+        }
         match handshake(stream, me) {
             Ok(found) => return Ok(found),
             Err(ConnectErr::HungUp) => hung_up = true,
@@ -460,22 +493,29 @@ fn connect_one(target: &str, me: &str, cancel: &AtomicBool) -> Result<(TcpStream
 /// The first of `targets` to greet us, racing multiple targets with a brief
 /// stagger so preferred targets win on fast links while fallbacks (like
 /// `ssh -R` on localhost) do not wait out a full timeout.
-fn connect(targets: &[String], me: &str) -> Result<(TcpStream, String), Option<String>> {
+///
+/// With `eager`, a connection that opens while it is the only one being tried
+/// wins without waiting for its greeting. Once targets race, only a greeting
+/// decides, so that audio is not sent to several listeners at once.
+fn connect(targets: &[String], me: &str, eager: bool) -> Result<Found, Option<String>> {
     if targets.len() <= 1 {
         let Some(target) = targets.first() else {
             return Err(None);
         };
         let cancel = AtomicBool::new(false);
-        return connect_one(target, me, &cancel).map_err(|hung_up| hung_up.then(|| target.clone()));
+        return connect_one(target, me, &cancel, || eager)
+            .map_err(|hung_up| hung_up.then(|| target.clone()));
     }
 
     let (tx, rx) = mpsc::channel();
     let found = Arc::new(AtomicBool::new(false));
+    let racing = Arc::new(AtomicBool::new(false));
     for (i, target) in targets.iter().enumerate() {
         let target = target.clone();
         let me = me.to_string();
         let tx = tx.clone();
         let found = found.clone();
+        let racing = racing.clone();
         thread::spawn(move || {
             if i > 0 {
                 // Give earlier targets a brief head start before racing fallbacks.
@@ -491,7 +531,10 @@ fn connect(targets: &[String], me: &str) -> Result<(TcpStream, String), Option<S
             if found.load(Ordering::Acquire) {
                 return;
             }
-            let result = connect_one(&target, &me, &found);
+            racing.fetch_or(i > 0, Ordering::AcqRel);
+            let result = connect_one(&target, &me, &found, || {
+                eager && i == 0 && !racing.load(Ordering::Acquire)
+            });
             let _ = tx.send((target, result));
         });
     }
@@ -511,6 +554,76 @@ fn connect(targets: &[String], me: &str) -> Result<(TcpStream, String), Option<S
         }
     }
     Err(hung_up)
+}
+
+/// We are sending to the first target before it has greeted us. If it stays
+/// silent, see whether one of the `others` does better, and if so give up on
+/// the connection we have for that one.
+fn scout(
+    shared: &Shared,
+    others: &[String],
+    me: &str,
+    stream: &TcpStream,
+    conn: u64,
+) -> Option<Found> {
+    let greeted = |s: &State| matches!(s.link, Link::Connected(_));
+    let (s, waited) = shared
+        .wake
+        .wait_timeout_while(shared.lock(), TARGET_STAGGER, |s| {
+            s.conn == conn && !s.quit && !greeted(s)
+        })
+        .unwrap_or_else(|e| e.into_inner());
+    drop(s);
+    if !waited.timed_out() {
+        return None;
+    }
+
+    // On a thread of its own, so that an unresponsive target does not hold us
+    // up once the first one has greeted us.
+    let (tx, rx) = mpsc::channel();
+    let (others, me) = (others.to_vec(), me.to_string());
+    thread::spawn(move || tx.send(connect(&others, &me, false)));
+    let found = loop {
+        let result = rx.recv_timeout(Duration::from_millis(20));
+        let mut s = shared.lock();
+        if s.quit || greeted(&s) {
+            return None;
+        }
+        match result {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Ok(found)) => {
+                // Still worth having if the first connection has died meanwhile.
+                if s.conn == conn {
+                    s.conn = 0;
+                    s.seq += 1;
+                    shared.wake.notify_all();
+                }
+                break found;
+            }
+            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    };
+    // `send` may be stuck writing to it.
+    let _ = stream.shutdown(Shutdown::Both);
+    Some(found)
+}
+
+/// Read the greeting of a listener we are already sending to. False if this
+/// turns out not to be one.
+fn await_greeting(shared: &Shared, mut stream: &TcpStream, conn: u64) -> bool {
+    let greeting = proto::read_hello(&mut stream);
+    let mut s = shared.lock();
+    if s.conn != conn {
+        return false;
+    }
+    let greeted = greeting.is_ok();
+    match greeting {
+        Ok(name) => s.link = Link::Connected(name),
+        Err(_) => s.conn = 0,
+    }
+    s.seq += 1;
+    shared.wake.notify_all();
+    greeted
 }
 
 fn read_reports(shared: &Shared, stream: TcpStream, conn: u64) {
@@ -558,6 +671,16 @@ enum AudioBatch {
         /// `(input_start_frame, input_len, trim_skip, trim_keep)` per 20 ms packet.
         packets: Vec<(u64, usize, u16, u16)>,
     },
+}
+
+/// Note that connection `conn` is of no more use.
+fn lost(shared: &Shared, conn: u64) {
+    let mut s = shared.lock();
+    if s.conn == conn {
+        s.conn = 0;
+        s.seq += 1;
+        shared.wake.notify_all();
+    }
 }
 
 /// Push state and audio to the listener until the connection is lost.
@@ -719,7 +842,22 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64, lossless: bool) {
             }
             Some(AudioBatch::Opus { track, packets }) => {
                 let enc = opus_enc.get_or_insert_with(proto::new_opus_encoder);
-                for (in_at, in_len, skip, keep) in packets {
+                // After a flush the listener has nothing to play: encoding the
+                // whole window takes milliseconds, so send the first packet as
+                // soon as it is ready and the rest in growing batches.
+                let mut write_at = if flush_cmd.is_some() { 1 } else { usize::MAX };
+                for (i, (in_at, in_len, skip, keep)) in packets.into_iter().enumerate() {
+                    if i == write_at {
+                        write_at *= 2;
+                        if stream.write_all(&out).is_err() {
+                            return lost(shared, conn);
+                        }
+                        out.clear();
+                        // Another seek has made the rest of these pointless.
+                        if Some(shared.lock().epoch) != epoch {
+                            break;
+                        }
+                    }
                     scratch.clear();
                     let got = if in_len > 0 {
                         track.copy_frames(in_at, in_len, &mut scratch)
@@ -737,13 +875,7 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64, lossless: bool) {
                     }
                     match enc.encode(&opus_in, OPUS_FRAME, &mut opus_pkt) {
                         Ok(n) => proto::encode_opus(&mut out, skip, keep, &opus_pkt[..n]),
-                        Err(_) => {
-                            let mut s = shared.lock();
-                            if s.conn == conn {
-                                s.conn = 0;
-                            }
-                            return;
-                        }
+                        Err(_) => return lost(shared, conn),
                     }
                 }
             }
@@ -755,11 +887,7 @@ fn send(shared: &Shared, mut stream: &TcpStream, conn: u64, lossless: bool) {
         }
         if !out.is_empty() {
             if stream.write_all(&out).is_err() {
-                let mut s = shared.lock();
-                if s.conn == conn {
-                    s.conn = 0;
-                }
-                return;
+                return lost(shared, conn);
             }
             last_write = Instant::now();
         }
@@ -914,6 +1042,113 @@ mod tests {
         wait_for("disconnect", Duration::from_secs(5), || {
             matches!(player.status().link, Link::Waiting(_))
         });
+    }
+
+    #[test]
+    fn sends_audio_without_waiting_for_the_greeting() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // The second target would be raced once the first is slow to greet us,
+        // but nobody is there.
+        let nobody = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let player = Player::new(vec![l.local_addr().unwrap().to_string(), nobody]);
+        player.load(tone(1.0));
+        let (mut peer, _) = l.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        proto::read_hello(&mut peer).unwrap();
+        let mut playing = false;
+        let mut frames = 0;
+        while frames < WINDOW - OPUS_FRAME as u64 {
+            match Cmd::read(&mut peer).unwrap() {
+                Cmd::Pause(on) => playing = !on,
+                Cmd::Flush(_) => frames = 0,
+                Cmd::Opus { keep, .. } => frames += keep as u64,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(playing);
+        assert!(matches!(player.status().link, Link::Waiting(_)));
+
+        thread::sleep(TARGET_STAGGER * 2);
+        proto::write_hello(&mut peer, "slow").unwrap();
+        wait_for("connection", Duration::from_secs(5), || {
+            player.status().link == Link::Connected("slow".into())
+        });
+        // The epoch carries on: progress on what was sent early counts.
+        let epoch = player.shared.lock().epoch;
+        let report = Report {
+            epoch,
+            consumed: 960,
+            played: 480,
+            volume: 70,
+        };
+        io::Write::write_all(&mut peer, &report.to_bytes()).unwrap();
+        wait_for("the playhead", Duration::from_secs(5), || {
+            player.status().pos == 480
+        });
+        assert_eq!(player.status().volume, Some(70));
+    }
+
+    /// A peer that accepts one connection, stays silent for `wait`, then
+    /// greets it as `name` if given, holds it for `hold` and closes it.
+    fn slow_peer(name: Option<&'static str>, wait: u64, hold: u64) -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            let (mut peer, _) = l.accept().unwrap();
+            proto::read_hello(&mut peer).unwrap();
+            thread::sleep(Duration::from_millis(wait));
+            if let Some(name) = name {
+                let _ = proto::write_hello(&mut peer, name);
+            }
+            thread::sleep(Duration::from_millis(hold));
+        });
+        addr
+    }
+
+    #[test]
+    fn uses_the_second_target_when_the_first_dies_while_it_is_being_tried() {
+        // The second greets only this one connection, so a player that drops
+        // it to start over never gets through.
+        let first = slow_peer(None, 150, 0);
+        let second = slow_peer(Some("second"), 200, 5000);
+        let player = Player::new(vec![first, second]);
+        wait_for("the second target", Duration::from_secs(5), || {
+            player.status().link == Link::Connected("second".into())
+        });
+    }
+
+    #[test]
+    fn a_silent_second_target_does_not_hide_the_loss_of_the_first() {
+        let first = slow_peer(Some("first"), 150, 200);
+        let second = slow_peer(None, 5000, 0);
+        let player = Player::new(vec![first, second]);
+        wait_for("the first target", Duration::from_secs(5), || {
+            player.status().link == Link::Connected("first".into())
+        });
+        // Well before the second one's handshake times out.
+        wait_for("its loss", Duration::from_millis(1500), || {
+            !matches!(player.status().link, Link::Connected(_))
+        });
+    }
+
+    #[test]
+    fn a_seek_replaces_what_was_being_sent() {
+        let player = connected();
+        player.load(tone(60.0));
+        for i in 0..200u64 {
+            player.seek(i * 4801);
+            thread::sleep(Duration::from_micros(i * 37 % 3000));
+        }
+        let at = 199 * 4801;
+        wait_for(
+            "playback from the last seek",
+            Duration::from_secs(5),
+            || player.status().pos > at,
+        );
+        assert!(player.status().pos < at + 5 * RATE as u64);
     }
 
     #[test]
