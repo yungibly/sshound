@@ -17,6 +17,7 @@ use symphonia::core::formats::{FormatReader, TrackType};
 use symphonia::core::packet::Packet;
 
 use crate::proto::{FRAME, RATE};
+use crate::source::to_s16;
 
 /// The longest an Opus packet can be: 120 ms.
 const MAX_FRAMES: usize = RATE as usize * 120 / 1000;
@@ -100,7 +101,7 @@ impl Stream {
         let at = pcm.len();
         pcm.resize(at + samples.len() * 2, 0);
         for (out, &sample) in pcm[at..].as_chunks_mut().0.iter_mut().zip(samples) {
-            *out = to_s16(sample * self.gain);
+            *out = to_s16(sample * self.gain).to_le_bytes();
         }
     }
 
@@ -185,14 +186,6 @@ fn duration(packet: &[u8]) -> Option<usize> {
     let count = repacketizer::nb_frames(packet).ok()?;
     let frames = (count * repacketizer::samples_per_frame(packet[0], RATE as i32)) as usize;
     (1..=MAX_FRAMES).contains(&frames).then_some(frames)
-}
-
-/// Round to nearest and saturate, without the library calls that `round` or
-/// `round_ties_even` are on x86-64: adding 1.5 * 2^23 leaves the integer in
-/// the low bits.
-fn to_s16(sample: f32) -> [u8; 2] {
-    let scaled = (sample * 32768.0).clamp(-32768.0, 32767.0);
-    ((scaled + 12_582_912.0).to_bits() as i16).to_le_bytes()
 }
 
 #[cfg(test)]
@@ -480,17 +473,5 @@ mod tests {
                 let _ = decode(&mut *format, stream, &AtomicBool::new(false), |_| ());
             }
         }
-    }
-
-    #[test]
-    fn samples_round_to_nearest_and_saturate() {
-        let s16 = |sample| i16::from_le_bytes(to_s16(sample));
-        for v in [-32768, -32767, -12345, -1, 0, 1, 777, 32767] {
-            assert_eq!(s16(v as f32 / 32768.0), v);
-        }
-        assert_eq!(s16(1.4 / 32768.0), 1);
-        assert_eq!(s16(-1.6 / 32768.0), -2);
-        assert_eq!((s16(2.0), s16(-2.0)), (32767, -32768));
-        assert_eq!(s16(f32::NAN), 0);
     }
 }

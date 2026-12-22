@@ -36,6 +36,7 @@ use symphonia::core::meta::MetadataOptions;
 
 use crate::opusfile;
 use crate::proto::{FRAME, RATE};
+use crate::source::to_s16;
 
 /// Frames per PCM storage block (1 second at 48 kHz = 192 KB).
 /// Storing fixed-size blocks avoids `Vec` doubling spikes on long files.
@@ -720,7 +721,7 @@ impl Resampler {
             pcm.extend(
                 self.output[keep]
                     .iter()
-                    .map(|out| s16le_frame(to_i16(out.re), to_i16(out.im))),
+                    .map(|out| s16le_frame(to_s16(out.re), to_s16(out.im))),
             );
             start += self.hop;
         }
@@ -732,13 +733,6 @@ impl Resampler {
 fn frames_at_48k(frames: u64, src_rate: u32) -> u64 {
     let src_rate = src_rate as u128;
     ((frames as u128 * RATE as u128 + src_rate / 2) / src_rate) as u64
-}
-
-/// Round a ±1.0 sample to 16 bits. Adding 1.5 * 2^23 leaves the nearest integer in the
-/// low mantissa bits, so loops over this vectorise on any CPU (`f32::round` is a
-/// function call on baseline x86-64). NaN becomes silence.
-fn to_i16(sample: f32) -> i16 {
-    (sample.clamp(-1.0, 1.0) * 32767.0 + 12_582_912.0).to_bits() as i16
 }
 
 /// Fallback streaming decode via `ffmpeg`, handling any container/codec Symphonia does not.
@@ -1237,19 +1231,6 @@ mod tests {
     }
 
     #[test]
-    fn to_i16_rounds_to_nearest_and_clips() {
-        for i in -400_000..=400_000 {
-            let s = i as f32 / 390_000.0;
-            let exact = s.clamp(-1.0, 1.0) as f64 * 32767.0;
-            // f32 leaves the product within 1/1024 of exact.
-            assert!((to_i16(s) as f64 - exact).abs() <= 0.501, "{s}");
-        }
-        assert_eq!(to_i16(f32::INFINITY), 32767);
-        assert_eq!(to_i16(f32::NEG_INFINITY), -32767);
-        assert_eq!(to_i16(f32::NAN), 0);
-    }
-
-    #[test]
     fn sum_of_squares_survives_full_scale() {
         let loudest = [i16::MIN.to_le_bytes(), i16::MIN.to_le_bytes()].concat();
         let frames = loudest.repeat(100_000);
@@ -1322,7 +1303,7 @@ mod tests {
             let out = resample(rate, &input);
             assert_eq!(out.len(), RATE as usize);
             // Away from the ends, where the tone starts and stops abruptly.
-            let want = tone(hz, RATE, out.len()).map(|s| s * 0.9 * 32767.0);
+            let want = tone(hz, RATE, out.len()).map(|s| s * 0.9 * 32768.0);
             for (i, (got, want)) in out.iter().zip(want).enumerate().skip(12_000).take(24_000) {
                 let err = (got[0] as f64 - want).abs();
                 assert!(err < 0.6, "{rate} Hz, frame {i}: {err}");
