@@ -1311,9 +1311,10 @@ mod tests {
             wait_for("track end", Duration::from_secs(5), || {
                 player.status().ended
             });
-            // Not where the sound before it ended.
+            // Not where the sound before it ended, which took 10 ms to notice.
+            // An output that fell behind may rush through 200 ms.
             let heard = start.elapsed().as_secs_f64();
-            assert!(heard >= 0.35, "over after {heard:.3}s");
+            assert!(heard >= 0.15, "over after {heard:.3}s");
         }
         drop(player);
         let _ = std::fs::remove_dir_all(&dir);

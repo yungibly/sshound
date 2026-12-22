@@ -41,6 +41,8 @@ struct Server {
     players: Arc<AtomicUsize>,
     /// Where the volume is kept between players; none when discarding audio.
     volume_file: Option<PathBuf>,
+    /// How often to report the playhead during playback.
+    report_every: Duration,
 }
 
 /// What `receive` leaves for the keeper, which it unparks after each change.
@@ -81,6 +83,7 @@ pub fn run(opts: Opts) -> Result<()> {
         log: true,
         players: Arc::new(AtomicUsize::new(0)),
         volume_file: volume_file().filter(|_| !opts.null),
+        report_every: REPORT_INTERVAL,
     };
     let mut threads = Vec::new();
     for ip in addrs {
@@ -233,6 +236,7 @@ fn spawn_private(null: bool, volume_file: Option<PathBuf>) -> Result<SocketAddr>
         log: false,
         players: Arc::new(AtomicUsize::new(0)),
         volume_file,
+        report_every: REPORT_INTERVAL,
     };
     thread::spawn(move || accept(listener, server));
     Ok(addr)
@@ -284,15 +288,13 @@ fn serve(mut stream: TcpStream, server: &Server) -> Result<()> {
 
     let inbox = Arc::new(Mutex::new(Inbox::default()));
     let keeper = {
-        let (stream, source, inbox, null, volume_file, log) = (
+        let (stream, source, inbox, server) = (
             stream.try_clone()?,
             source.clone(),
             inbox.clone(),
-            server.null,
-            server.volume_file.clone(),
-            server.log,
+            server.clone(),
         );
-        thread::spawn(move || keep(stream, source, output, null, volume_file, log, inbox))
+        thread::spawn(move || keep(stream, source, output, server, inbox))
     };
     source.set_keeper(keeper.thread().clone());
     let result = receive(&mut stream, &source, &inbox, keeper.thread());
@@ -403,9 +405,7 @@ fn keep(
     mut stream: TcpStream,
     source: Shared,
     mut output: Output,
-    null: bool,
-    volume_file: Option<PathBuf>,
-    log: bool,
+    server: Server,
     inbox: Arc<Mutex<Inbox>>,
 ) {
     let mut last = Report::default();
@@ -416,9 +416,9 @@ fn keep(
     let mut save_failed = false;
 
     let mut flush_volume = |percent: u8| {
-        if let Some(path) = &volume_file
+        if let Some(path) = &server.volume_file
             && let Err(e) = save_volume(path, percent)
-            && log
+            && server.log
             && !save_failed
         {
             save_failed = true;
@@ -457,7 +457,7 @@ fn keep(
 
         if !healthy && last_reopen.elapsed() > Duration::from_secs(1) {
             last_reopen = Instant::now();
-            if let Ok(fresh) = Output::open(source.clone(), null) {
+            if let Ok(fresh) = Output::open(source.clone(), server.null) {
                 output = fresh;
                 output_running = false;
             }
@@ -479,7 +479,7 @@ fn keep(
             || report.volume != last.volume
             || (report.played > 0 && last.played == 0)
             || (report != last && source.queued() == 0 && report.played == report.consumed);
-        let due_report = report != last && since_sent.is_none_or(|d| d >= REPORT_INTERVAL);
+        let due_report = report != last && since_sent.is_none_or(|d| d >= server.report_every);
         let due_heartbeat = since_sent.is_none_or(|d| d >= HEARTBEAT_INTERVAL);
 
         if urgent || due_report || due_heartbeat {
@@ -496,10 +496,10 @@ fn keep(
         // epoch or the last one queued has been heard.
         let mut wait = match last_sent {
             Some(t) => HEARTBEAT_INTERVAL.saturating_sub(t.elapsed()),
-            None => REPORT_INTERVAL,
+            None => server.report_every,
         };
         if wanted || output_running || !healthy {
-            wait = wait.min(REPORT_INTERVAL);
+            wait = wait.min(server.report_every);
         }
         if let Some(due) = volume_due {
             wait = wait.min(due);
@@ -600,25 +600,34 @@ mod tests {
 
     #[test]
     fn reports_the_first_frames_heard_after_a_seek_at_once() {
-        let mut stream = TcpStream::connect(spawn_local(true).unwrap()).unwrap();
+        // With no regular reports, the next one after a seek's own would be the
+        // heartbeat, half a second in.
+        let server = Server {
+            name: "listener".into(),
+            null: true,
+            log: false,
+            players: Arc::new(AtomicUsize::new(0)),
+            volume_file: None,
+            report_every: Duration::from_secs(60),
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || accept(listener, server));
+
+        let mut stream = TcpStream::connect(addr).unwrap();
         proto::write_hello(&mut stream, "seeker").unwrap();
         proto::read_hello(&mut stream).unwrap();
         send(&mut stream, &[Cmd::Pause(false)]);
-        let mut first: Vec<u64> = (1..=9)
+        let mut first: Vec<u64> = (1..=5)
             .map(|epoch| {
-                // Fall out of step with the regular reports.
-                thread::sleep(Duration::from_millis(100 + epoch as u64 * 7));
-                send(
-                    &mut stream,
-                    &[Cmd::Flush(epoch), Cmd::Audio(vec![0; 24_000 * FRAME])],
-                );
+                let audio = Cmd::Audio(vec![0; 48_000 * FRAME]);
+                send(&mut stream, &[Cmd::Flush(epoch), audio]);
                 report_when(&mut stream, |r| r.epoch == epoch && r.played > 0).played
             })
             .collect();
         first.sort();
-        // One tick of the output, or two if we were slow to get to it: a
-        // regular report would find it anywhere in the first 50 ms.
-        assert!(first[4] <= 960, "first reported at {first:?} frames");
+        // A few ms, but leave a busy machine plenty of time to get to it.
+        assert!(first[2] <= 12_000, "first reported at {first:?} frames");
     }
 
     #[test]

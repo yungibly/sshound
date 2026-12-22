@@ -24,8 +24,8 @@ FORMULA_TAIL = r'''
 
   def caveats
     <<~EOS
-      Common audio formats (WAV, FLAC, MP3, OGG, AAC/MP4, ALAC, AIFF) decode
-      built-in. For other formats, install ffmpeg on the machine with the files:
+      Common audio formats (WAV, FLAC, MP3, OGG, Opus, AAC/MP4, ALAC, AIFF)
+      decode built-in. For other formats, install ffmpeg on the machine with the files:
         brew install ffmpeg
       The listener (`sshound listen`) does not need it.
     EOS
@@ -135,7 +135,7 @@ def prepare(tag, version, repository, packages, output, changelog=CHANGELOG):
         "`SHA256SUMS`, verify with `shasum -a 256 --ignore-missing -c SHA256SUMS` "
         "on macOS or `sha256sum --ignore-missing -c SHA256SUMS` on Linux, then "
         "extract and copy `bin/sshound` onto your PATH.\n\n"
-        "Common formats (WAV, FLAC, MP3, OGG, AAC/MP4, ALAC, AIFF) decode "
+        "Common formats (WAV, FLAC, MP3, OGG, Opus, AAC/MP4, ALAC, AIFF) decode "
         "built-in; install `ffmpeg` on the machine with the files for other "
         "formats. Automated checks cover the protocol and a silent listener on "
         "every platform; they cannot hear real audio output.\n"

@@ -611,10 +611,17 @@ mod tests {
 
     #[test]
     fn keeper_is_unparked_at_the_first_and_the_last_frame_heard() {
-        let unparked = || {
+        // Neither is a matter of how fast this machine is right now.
+        let parked_for = |limit| {
             let start = std::time::Instant::now();
-            std::thread::park_timeout(std::time::Duration::from_millis(200));
-            start.elapsed() < std::time::Duration::from_millis(150)
+            std::thread::park_timeout(limit);
+            start.elapsed()
+        };
+        let soon = std::time::Duration::from_millis(50);
+        let long = std::time::Duration::from_secs(10);
+        let unparked = |expected| match expected {
+            true => parked_for(long) < long,
+            false => parked_for(soon) < soon,
         };
         let s = playing();
         s.set_keeper(std::thread::current());
@@ -624,18 +631,18 @@ mod tests {
             s.push(&pcm(480 * 3, 1000));
             s.fill(&mut out, 2, RATE, 480);
             assert_eq!(s.report().played, 0);
-            assert!(!unparked(), "nothing heard yet");
+            assert!(!unparked(false), "nothing heard yet");
             s.fill(&mut out, 2, RATE, 480);
             assert_eq!(s.report().played, 480);
-            assert!(unparked(), "the first frames are heard");
+            assert!(unparked(true), "the first frames are heard");
             s.fill(&mut out, 2, RATE, 480);
             assert_eq!(s.report().played, 960);
-            assert!(!unparked(), "in full flow");
+            assert!(!unparked(false), "in full flow");
             s.fill(&mut out, 2, RATE, 480);
             assert_eq!(s.report().played, 1440);
-            assert!(unparked(), "the last frames are heard");
+            assert!(unparked(true), "the last frames are heard");
             s.fill(&mut out, 2, RATE, 480);
-            assert!(!unparked(), "nothing more to hear");
+            assert!(!unparked(false), "nothing more to hear");
         }
     }
 
