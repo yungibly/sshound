@@ -486,12 +486,12 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         assert!(heard.len() >= Pipe::TRIAL / 2, "{} bytes", heard.len());
         let (source, mut samples) = (source(), [0.0; 960]);
-        for (i, tick) in heard.chunks_exact(960 * 2).enumerate() {
+        for (i, tick) in heard.as_chunks::<{ 960 * 2 }>().0.iter().enumerate() {
             source.fill(&mut samples, 2, RATE, 2880);
             let want: Vec<u8> = (samples.iter())
                 .flat_map(|&s| to_s16(s).to_le_bytes())
                 .collect();
-            assert!(tick == want, "tick {i} is not what was to be played");
+            assert!(want == tick, "tick {i} is not what was to be played");
         }
     }
 
