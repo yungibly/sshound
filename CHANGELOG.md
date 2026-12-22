@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.4.0
+
+- Playback starts sooner. The player no longer waits for a listener to answer
+  before sending it audio, nor for half a second of audio before sending any: on
+  Linux the first sound leaves about 6 ms after launch instead of 26 ms, and
+  after a seek or a track change it leaves as soon as it is encoded.
+- Decoding a whole track is about 1.3 to 1.8 times as fast for most formats, and
+  over 3 times as fast for WAV.
+- Ogg Opus files now decode in-process too, without `ffmpeg`. Mono ones play 3 dB
+  louder than before, which is the level of mono files in every other format.
+- The playhead follows a seek within about 10 ms of it being heard, down from
+  over 50 ms. Both ends use less CPU and wake up less often during playback, and
+  short network stalls are less likely to be heard.
+- Sounds shorter than half a second are no longer skipped or cut off when played
+  on the same machine after another one.
+- Files above 48 kHz keep more of their highest frequencies when converted, and
+  uncompressed audio played at 100% volume through `pw-cat` or `aplay` reaches
+  it unaltered.
+- When the first of several listeners stops responding, the player moves on to
+  the next one more reliably, and it no longer hammers one that hangs up.
+- A float WAV with invalid samples no longer stops the player from decoding it.
+- The protocol is unchanged: this version works with v0.3.0 at the other end.
+
 ## v0.3.0
 
 - Remote audio is now compressed with Opus at 192 kbit/s (48 kHz stereo) by
