@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 
 use crate::output::{Output, Shared};
 use crate::proto::{self, FRAME, OPUS_FRAME, Report, WireCmd};
-use crate::source::{MAX_QUEUE, Source};
+use crate::source::{MAX_QUEUE, Source, to_s16};
 
 const MAX_PLAYERS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -360,14 +360,12 @@ fn receive(stream: &mut TcpStream, source: &Shared, wake: &WakeSignal) -> Result
                     .map_err(|e| anyhow::anyhow!("opus decode failed: {e:?}"))?;
                 let start = (skip as usize).min(decoded);
                 let end = (start + keep as usize).min(decoded);
-                let n = end - start;
-                for (i, frame) in opus_frames[..n].iter_mut().enumerate() {
-                    let base = (start + i) * 2;
-                    frame[0] = (opus_f32[base].clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                    frame[1] = (opus_f32[base + 1].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                let kept = &opus_f32.as_chunks::<2>().0[start..end];
+                for (out, &[l, r]) in opus_frames.iter_mut().zip(kept) {
+                    *out = [to_s16(l), to_s16(r)];
                 }
                 let waiting = Instant::now();
-                let mut slice = &opus_frames[..n];
+                let mut slice = &opus_frames[..kept.len()];
                 while !slice.is_empty() {
                     while source.queued() > MAX_QUEUE {
                         anyhow::ensure!(waiting.elapsed() < Duration::from_secs(60), "queue stuck");
