@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::output::{Output, Shared};
-use crate::proto::{self, FRAME, OPUS_FRAME, Report, WireCmd};
+use crate::proto::{self, FRAME, OPUS_FRAME, RATE, Report, WireCmd};
 use crate::source::{MAX_QUEUE, Source, to_s16};
 
 const MAX_PLAYERS: usize = 8;
@@ -179,7 +179,15 @@ impl LocalSink {
         }
 
         if wanted || self.output_running || !healthy {
-            let active = Duration::from_millis(25);
+            // As often as the listener reports, but twice that when the player
+            // is about to see playback start or a track end.
+            let steady =
+                self.source.report().played > 0 && self.source.queued() > RATE as usize / 10;
+            let active = if steady {
+                REPORT_INTERVAL
+            } else {
+                REPORT_INTERVAL / 2
+            };
             next_due = Some(next_due.map_or(active, |d| d.min(active)));
         }
         next_due
