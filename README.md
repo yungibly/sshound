@@ -27,8 +27,8 @@ onto your `PATH`, or build it with `cargo install --path .`.
 
 - **Wherever the files are:** common formats (WAV, FLAC, MP3, OGG with Vorbis or
   Opus, AAC/MP4, ALAC, AIFF) decode built-in with nothing else to install. For
-  other formats (such as WMA, WebM and other video containers, or surround
-  downmix), `sshound` falls back to `ffmpeg` on the `PATH` (`brew install
+  other formats (such as WMA, WebM and other video containers, surround downmix,
+  or several Opus files strung together), `sshound` falls back to `ffmpeg` on the `PATH` (`brew install
   ffmpeg`).
 - **Wherever the sound comes out:** needs nothing else on macOS; it plays
   through the default output device. On Linux it plays through `pw-cat` or

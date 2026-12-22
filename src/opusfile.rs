@@ -4,8 +4,11 @@
 //! carries the audio on the wire, has no containers. This joins the two.
 //!
 //! WebM and Matroska are left to `ffmpeg`: Symphonia does not tell how much to
-//! cut from their end, and may lose all that follows a damaged spot.
+//! cut from their end, and may lose all that follows a damaged spot. So are
+//! files strung together (see `strung_together`).
 
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
@@ -13,7 +16,7 @@ use rusty_opus::{OpusDecoder, repacketizer};
 use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::errors::Error as SymphError;
 use symphonia::core::formats::well_known::FORMAT_ID_OGG;
-use symphonia::core::formats::{FormatReader, TrackType};
+use symphonia::core::formats::{FormatReader, Track, TrackType};
 use symphonia::core::packet::Packet;
 
 use crate::proto::{FRAME, RATE};
@@ -34,8 +37,8 @@ pub struct Stream {
     /// Frames still to drop from the start (the encoder's pre-skip).
     skip: usize,
     gain: f32,
-    /// Granule position the file ends at, if its last page is there to tell.
-    end: Option<i64>,
+    /// Whether the last page is there to tell where the file ends.
+    ends: bool,
     /// How long the stream plays for, going by its first and last page.
     pub frames: Option<u64>,
     /// Always stereo, for what goes to `out` is, and packets may be either
@@ -44,12 +47,22 @@ pub struct Stream {
     /// The frame being decoded, as a packet of its own.
     frame: Vec<u8>,
     out: Vec<[f32; 2]>,
+    /// Audio beyond what its page claims to hold. On the last page that is
+    /// padding; on any other, the muxer got the page's position wrong.
+    held: Vec<u8>,
+    /// Where the next packet starts if it is on the same page.
+    next: i64,
 }
 
 impl Stream {
     /// `None` if the audio in `format` is not something this module gets right.
     pub fn open(format: &dyn FormatReader) -> Option<Stream> {
         if format.format_info().format != FORMAT_ID_OGG {
+            return None;
+        }
+        // Tracks come in no telling order, and the first in the file is wanted.
+        let audio = |track: &&Track| track.track_type() == Some(TrackType::Audio);
+        if format.tracks().iter().filter(audio).count() > 1 {
             return None;
         }
         let track = format.default_track(TrackType::Audio)?;
@@ -75,11 +88,13 @@ impl Stream {
             track_id: track.id,
             skip: pre_skip.into(),
             gain: 10f32.powf(gain as f32 / (20.0 * 256.0)),
-            end,
+            ends: end.is_some(),
             frames,
             decoder: OpusDecoder::new(RATE as i32, 2).ok()?,
             frame: Vec::new(),
             out: vec![[0.0; 2]; MAX_FRAMES],
+            held: Vec::new(),
+            next: 0,
         })
     }
 
@@ -90,18 +105,23 @@ impl Stream {
         };
         let start = self.skip.min(frames);
         self.skip -= start;
-        // Granule positions elsewhere than on the last page do not cut audio.
-        let page_end = packet.pts.get().saturating_add_unsigned(packet.dur.get());
-        let trim = match self.end {
-            Some(end) if page_end >= end => packet.trim_end.get() as usize,
-            _ => 0,
-        };
-        let end = frames.saturating_sub(trim).max(start);
-        let samples = self.out[start..end].as_flattened();
-        let at = pcm.len();
-        pcm.resize(at + samples.len() * 2, 0);
-        for (out, &sample) in pcm[at..].as_chunks_mut().0.iter_mut().zip(samples) {
-            *out = to_s16(sample * self.gain).to_le_bytes();
+        // Another page starts where the last one claimed to end, which is not
+        // where its packets did if any audio is held.
+        if packet.pts.get() != self.next {
+            pcm.append(&mut self.held);
+        }
+        let trim = packet.trim_end.get();
+        self.next = (packet.pts.get())
+            .saturating_add_unsigned(packet.dur.get())
+            .saturating_add_unsigned(trim);
+        let end = frames.saturating_sub(trim as usize).max(start);
+        for (range, to) in [(start..end, pcm), (end..frames, &mut self.held)] {
+            let samples = self.out[range].as_flattened();
+            let at = to.len();
+            to.resize(at + samples.len() * 2, 0);
+            for (out, &sample) in to[at..].as_chunks_mut().0.iter_mut().zip(samples) {
+                *out = to_s16(sample * self.gain).to_le_bytes();
+            }
         }
     }
 
@@ -177,8 +197,35 @@ pub fn decode(
             pcm.clear();
         }
     }
+    if let Some(stream) = &mut stream
+        && !stream.ends
+    {
+        pcm.append(&mut stream.held);
+    }
     sink(&pcm);
     Ok(())
+}
+
+/// Whether `file` holds several Ogg files one after another (`tracks` being those
+/// of the first), going by the stream its last page belongs to. Symphonia cannot
+/// always tell where one ends, and may lose the next if its start is empty or
+/// damaged.
+pub fn strung_together(file: &File, tracks: &[Track]) -> bool {
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    // The most a page can hold, and as much again for junk behind the last.
+    let mut tail = vec![0; len.min(1 << 17) as usize];
+    let at = len - tail.len() as u64;
+    // Pipes cannot be read out of order.
+    if file.read_exact_at(&mut tail, at).is_err() {
+        return false;
+    }
+    let last = (tail.windows(18)).rfind(|w| w.starts_with(b"OggS\0"));
+    last.is_some_and(|page| {
+        let serial = u32::from_le_bytes([page[14], page[15], page[16], page[17]]);
+        tracks.iter().all(|track| track.id != serial)
+    })
 }
 
 /// Frames in an Opus packet, unless its header makes no sense.
@@ -191,6 +238,7 @@ fn duration(packet: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::ops::Range;
 
     use rusty_opus::repacketizer::{Repacketizer, pad_packet};
     use rusty_opus::{Application, OpusEncoder};
@@ -254,6 +302,13 @@ mod tests {
         let mut crc = Crc32::new(0);
         crc.process_buf_bytes(page);
         page[22..26].copy_from_slice(&crc.crc().to_le_bytes());
+    }
+
+    /// Where the pages of `file` are.
+    fn pages(file: &[u8]) -> Vec<Range<usize>> {
+        let starts = (0..file.len()).filter(|&i| file[i..].starts_with(b"OggS"));
+        let ends: Vec<_> = starts.chain([file.len()]).collect();
+        ends.windows(2).map(|w| w[0]..w[1]).collect()
     }
 
     /// An Ogg stream of `packets`, ending at granule position `end`.
@@ -427,16 +482,73 @@ mod tests {
     }
 
     #[test]
-    fn files_may_be_strung_together() {
-        let pcm = tone(24_000);
-        let packets = encode(new_opus_encoder(), &pcm, 2);
-        let head = head(2, OPUS_LOOKAHEAD, 0, 0);
-        let one = ogg(SERIAL, head.clone(), &packets, 20_000);
-        let other = ogg(SERIAL + 1, head, &packets, 24_000);
-        let (_, first) = play(one.clone());
-        let (_, second) = play(other.clone());
-        assert_eq!(second.len(), 24_000 - OPUS_LOOKAHEAD);
-        assert_eq!(play([one, other].concat()).1, [first, second].concat());
+    fn wrong_positions_cost_no_audio() {
+        let packets = encode(new_opus_encoder(), &tone(96_000), 2);
+        let good = ogg(SERIAL, head(2, 0, 0, 0), &packets, 96_000);
+        let (_, whole) = play(good.clone());
+        assert_eq!(whole.len(), 96_000);
+        type Position = fn(i64) -> i64;
+        let wrong: [(&str, Position); 5] = [
+            ("nothing", |_| 0),
+            ("the same everywhere", |_| 48_000),
+            ("packets", |frames| frames / OPUS_FRAME as i64),
+            ("milliseconds", |frames| frames / 48),
+            ("starting over", |frames| frames % 60_000),
+        ];
+        for (name, position) in wrong {
+            let mut file = good.clone();
+            let pages = pages(&file);
+            for page in &pages[2..] {
+                let at = page.start + 6..page.start + 14;
+                let frames = i64::from_le_bytes(file[at.clone()].try_into().unwrap());
+                file[at].copy_from_slice(&position(frames).to_le_bytes());
+                checksum(&mut file[page.clone()]);
+            }
+            // All but what looks like padding on the last page.
+            let last = packets.len() % 12 * OPUS_FRAME;
+            let (_, got) = play(file);
+            assert!(got.len() >= whole.len() - last, "{name}: {}", got.len());
+            assert!(got == whole[..got.len()], "{name}");
+        }
+    }
+
+    #[test]
+    fn files_strung_together_are_told_by_their_last_page() {
+        let packets = encode(new_opus_encoder(), &tone(24_000), 2);
+        let ogg = |serial| ogg(serial, head(2, OPUS_LOOKAHEAD, 0, 0), &packets, 24_000);
+        let path = std::env::temp_dir().join(format!("sshound-chain-{}", std::process::id()));
+        let strung_together = |file: Vec<u8>| {
+            std::fs::write(&path, &file).unwrap();
+            let (format, _) = open(file);
+            strung_together(&File::open(&path).unwrap(), format.tracks())
+        };
+        assert!(!strung_together(ogg(SERIAL)));
+        assert!(!strung_together([ogg(SERIAL), vec![0; 60_000]].concat()));
+        assert!(strung_together([ogg(SERIAL), ogg(SERIAL + 1)].concat()));
+        std::fs::remove_file(&path).unwrap();
+
+        // The rest cannot be told, so they are played here.
+        let (_, one) = play(ogg(SERIAL));
+        assert_eq!(one.len(), 24_000 - OPUS_LOOKAHEAD);
+        let (_, both) = play([ogg(SERIAL), ogg(SERIAL + 1)].concat());
+        assert_eq!(both, [one.clone(), one].concat());
+    }
+
+    #[test]
+    fn leaves_a_choice_of_tracks_to_ffmpeg() {
+        let packets = encode(new_opus_encoder(), &tone(9600), 2);
+        let ogg = |serial| ogg(serial, head(2, 0, 0, 0), &packets, 9600);
+        let (one, other) = (ogg(SERIAL + 1), ogg(SERIAL));
+        let headers = pages(&one)[0].end;
+        let both = [
+            &one[..headers],
+            &other[..headers],
+            &one[headers..],
+            &other[headers..],
+        ];
+        let (format, stream) = open(both.concat());
+        assert_eq!(format.tracks().len(), 2);
+        assert!(stream.is_none());
     }
 
     #[test]
@@ -455,12 +567,8 @@ mod tests {
                 let at = 100 + random(file.len() - 100);
                 file[at] = random(256) as u8;
             }
-            let starts: Vec<_> = (0..file.len())
-                .filter(|&i| file[i..].starts_with(b"OggS"))
-                .chain([file.len()])
-                .collect();
-            for page in starts.windows(2).filter(|w| w[1] - w[0] > 27) {
-                checksum(&mut file[page[0]..page[1]]);
+            for page in pages(&file).into_iter().filter(|p| p.len() > 27) {
+                checksum(&mut file[page]);
             }
             let source = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
             let hint = Default::default();

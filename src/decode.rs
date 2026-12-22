@@ -333,6 +333,7 @@ fn try_symphonia(
     let Ok(file) = File::open(path) else {
         return Err(Some(tx));
     };
+    let same_file = file.try_clone();
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -365,6 +366,9 @@ fn try_symphonia(
         return Err(Some(tx));
     };
     if audio_params.codec == CODEC_ID_OPUS {
+        if same_file.is_ok_and(|file| opusfile::strung_together(&file, format.tracks())) {
+            return Err(Some(tx));
+        }
         let Some(stream) = opusfile::Stream::open(&*format) else {
             return Err(Some(tx));
         };

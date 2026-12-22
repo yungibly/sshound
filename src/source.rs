@@ -226,6 +226,7 @@ impl Queue<'_> {
 /// vectorise on any CPU (`f32::round` is a library call on baseline x86-64).
 #[inline]
 pub fn to_s16(sample: f32) -> i16 {
+    let sample = if sample.is_nan() { 0.0 } else { sample };
     let scaled = (sample * 32768.0).clamp(-32768.0, 32767.0);
     (scaled + 12_582_912.0).to_bits() as i16
 }
@@ -762,6 +763,7 @@ mod tests {
         assert_eq!(to_s16(f32::INFINITY), i16::MAX);
         assert_eq!(to_s16(f32::NEG_INFINITY), i16::MIN);
         assert_eq!(to_s16(f32::NAN), 0);
+        assert_eq!(to_s16(f32::from_bits(0x7fc0_7fff)), 0);
     }
 
     #[test]
